@@ -84,7 +84,7 @@ def start_bot(proxy):
     )
     return subprocess.Popen(
         [sys.executable, "-m", "windows_autostart.supervisor", str(os.getpid())],
-        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        env=env, stdin=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
 
@@ -145,6 +145,17 @@ class Supervisor:
                 raise SystemExit(AUTH_REQUIRED_EXIT_CODE)
             self.bot = None
 
+    def send_route_heartbeat(self, now):
+        if now < self.next_route:
+            return
+        self.next_route = now + ROUTE_INTERVAL
+        route = find_route()
+        if route != self.route:
+            self.set_ready_route(None)
+            self.route = route
+        # Windows reconciles its network rules on every heartbeat.
+        print("route " + (" ".join(route) if route else "unavailable"), flush=True)
+
     def tick(self, now):
         if self.bot is None:
             if self.max_token and is_rejected(self.max_token):
@@ -161,13 +172,7 @@ class Supervisor:
                 self.next_probe = min(self.next_probe, self.next_start)
                 self.report("bot-exited")
 
-        if now >= self.next_route:
-            route = find_route()
-            if route != self.route:
-                self.set_ready_route(None)
-                self.route = route
-            print("route " + (" ".join(route) if route else "unavailable"), flush=True)
-            self.next_route = now + ROUTE_INTERVAL
+        self.send_route_heartbeat(now)
 
         if self.ready_route is None:
             self.report("telegram-unavailable" if self.bot is not None else "waiting-network")
@@ -208,15 +213,18 @@ class Supervisor:
                 if selector.select(timeout=1):
                     chunk = os.read(sys.stdin.fileno(), 4096)
                     if not chunk:
-                        break
+                        print("state wsl-control-closed", flush=True)
+                        return
                     pending += chunk
                     while b"\n" in pending:
                         line, pending = pending.split(b"\n", 1)
                         if not self.handle_command(line.strip().decode("ascii")):
                             return
                     if len(pending) > 256:
+                        print("state wsl-control-invalid", flush=True)
                         return
                 self.tick(time.monotonic())
+            print("state wsl-lease-expired", flush=True)
 
 
 def run_bot(parent_pid):
@@ -256,5 +264,7 @@ if __name__ == "__main__":
         else:
             main()
     except Exception:
-        # Do not emit exception text, URLs or tracebacks on the control channel.
+        # Write only a fixed event to the worker channel; a child's stderr is discarded.
+        if len(sys.argv) == 1:
+            print("state wsl-worker-error", flush=True)
         sys.exit(1)

@@ -405,7 +405,7 @@ class MaxClient:
                     await asyncio.gather(*tasks, return_exceptions=True)
                     raise
                 except Exception:
-                    log.exception("Connection error")
+                    log.exception("Connection error", extra={"diagnostic_event": "max-connection-failed"})
 
                 finally:
                     if self._heartbeat_task:
@@ -427,7 +427,10 @@ class MaxClient:
                     except Exception:
                         log.exception("on_disconnect callback error")
 
-                log.info("Reconnecting in %ds...", self.RECONNECT_SEC)
+                log.info(
+                    "Reconnecting in %ds...", self.RECONNECT_SEC,
+                    extra={"diagnostic_event": "max-reconnecting"},
+                )
                 await asyncio.sleep(self.RECONNECT_SEC)
 
     def _hello_payload(self) -> dict:
@@ -500,7 +503,7 @@ class MaxClient:
 
             elif op == OpCode.AUTH_SNAPSHOT and cmd == 1:
                 self._my_id = payload.get("profile", {}).get("contact", {}).get("id")
-                log.info("Authorized! my_id=%s", self._my_id)
+                log.info("Authorized! my_id=%s", self._my_id, extra={"diagnostic_event": "max-authorized"})
                 if self.debug:
                     self._dump_json("snapshot.json", payload)
 

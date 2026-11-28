@@ -2,6 +2,8 @@ import asyncio
 import os
 import subprocess
 import sys
+from collections import deque
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -237,3 +239,74 @@ def test_rejected_token_stops_fresh_worker_before_network_probe(monkeypatch, tmp
 
     assert stopped.value.code == AUTH_REQUIRED_EXIT_CODE
     route.assert_not_called()
+
+
+@pytest.mark.parametrize("blocked_until", [None, 120])
+def test_worker_heartbeats_for_over_five_minutes(monkeypatch, blocked_until):
+    now = 0
+    route_frames = []
+    states = []
+    commands = deque()
+    route = "192.0.2.1 192.0.2.2"
+    bot = Mock()
+    bot.poll.return_value = None
+    start = Mock(return_value=bot)
+    stop = Mock()
+
+    class ControlPipe:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def register(self, *_args):
+            pass
+
+        def select(self, timeout):
+            nonlocal now
+            now += timeout
+            if now >= 331:
+                commands.append(b"stop\n")
+            return bool(commands)
+
+    def receive_worker_frame(message, *, flush):
+        if message == f"route {route}":
+            route_frames.append(now)
+            blocked = blocked_until is not None and 50 <= now < blocked_until
+            reply = "blocked" if blocked else f"ready {route}"
+            commands.append((reply + "\n").encode("ascii"))
+        else:
+            states.append(message)
+
+    async def get_me(*_args):
+        return True
+
+    monkeypatch.setattr(supervisor, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(supervisor, "selectors", SimpleNamespace(
+        DefaultSelector=ControlPipe, EVENT_READ=1,
+    ))
+    monkeypatch.setattr(supervisor, "sys", SimpleNamespace(stdin=SimpleNamespace(fileno=lambda: 0)))
+    monkeypatch.setattr(supervisor, "os", SimpleNamespace(read=lambda *_args: commands.popleft()))
+    monkeypatch.setattr(supervisor, "print", receive_worker_frame, raising=False)
+    monkeypatch.setattr(supervisor, "find_route", lambda: tuple(route.split()))
+    monkeypatch.setattr(supervisor, "telegram_ready", get_me)
+    monkeypatch.setattr(supervisor, "start_bot", start)
+    monkeypatch.setattr(supervisor, "stop_bot", stop)
+
+    worker = supervisor.Supervisor("dummy", "https://example.test")
+    worker.run()
+
+    assert now == 331
+    assert route_frames == list(range(1, 331, supervisor.ROUTE_INTERVAL))
+    assert worker.last_lease == route_frames[-1] + 1
+    assert worker.bot is bot
+    start.assert_called_once_with("socks5://192.0.2.1:20808")
+    stop.assert_not_called()
+    if blocked_until is not None:
+        assert states == [
+            "state waiting-network", "state bot-running",
+            "state telegram-unavailable", "state bot-running",
+        ]
+    else:
+        assert states == ["state waiting-network", "state bot-running"]

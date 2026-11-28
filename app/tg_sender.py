@@ -67,13 +67,22 @@ class TelegramSender:
             try:
                 return await coro_factory()
             except RetryAfter as e:
-                log.warning("Telegram rate limit, retry after %ss", e.retry_after)
+                log.warning(
+                    "Telegram rate limit, retry after %ss", e.retry_after,
+                    extra={"diagnostic_event": "telegram-rate-limited"},
+                )
                 await asyncio.sleep(e.retry_after)
             except TimedOut:
-                log.warning("Telegram timeout (attempt %d/%d). Consider increasing TG_ timeouts settings", attempt, MAX_RETRIES)
+                log.warning(
+                    "Telegram timeout (attempt %d/%d). Consider increasing TG_ timeouts settings",
+                    attempt, MAX_RETRIES, extra={"diagnostic_event": "telegram-send-timeout"},
+                )
                 await asyncio.sleep(2 * attempt)
             except Exception:
-                log.exception("Failed to send to Telegram (attempt %d/%d)", attempt, MAX_RETRIES)
+                log.exception(
+                    "Failed to send to Telegram (attempt %d/%d)", attempt, MAX_RETRIES,
+                    extra={"diagnostic_event": "telegram-send-failed"},
+                )
                 if attempt == MAX_RETRIES:
                     return None
                 await asyncio.sleep(2 * attempt)

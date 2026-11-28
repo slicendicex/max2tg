@@ -118,66 +118,95 @@ function Get-PortListeners {
 }
 
 function Sync-Network([string]$Gateway, [string]$Guest) {
-    if (-not (Test-IPv4 $Gateway) -or -not (Test-IPv4 $Guest) -or $Gateway -eq $Guest) {
-        throw 'Invalid WSL NAT addresses.'
-    }
-    $adapter = Get-NetIPAddress -AddressFamily IPv4 -IPAddress $Gateway |
-        Where-Object InterfaceAlias -like 'vEthernet (WSL*' | Select-Object -First 1
-    if (-not $adapter -or $adapter.PrefixLength -le 0 -or $adapter.PrefixLength -ge 32) {
-        throw 'Gateway is not assigned to the WSL NAT adapter.'
-    }
-    $local = ([Net.IPAddress]::Parse($Gateway)).GetAddressBytes()
-    $remote = ([Net.IPAddress]::Parse($Guest)).GetAddressBytes()
-    for ($bit = 0; $bit -lt $adapter.PrefixLength; $bit++) {
-        $index = [int][Math]::Floor($bit / 8)
-        $mask = 128 -shr ($bit % 8)
-        if (($local[$index] -band $mask) -ne ($remote[$index] -band $mask)) {
-            throw 'Guest is outside the WSL NAT subnet.'
+    $phase = 'wsl-route'
+    try {
+        if (-not (Test-IPv4 $Gateway) -or -not (Test-IPv4 $Guest) -or $Gateway -eq $Guest) {
+            throw 'Invalid WSL NAT addresses.'
         }
-    }
+        $adapter = Get-NetIPAddress -AddressFamily IPv4 -IPAddress $Gateway |
+            Where-Object InterfaceAlias -like 'vEthernet (WSL*' | Select-Object -First 1
+        if (-not $adapter -or $adapter.PrefixLength -le 0 -or $adapter.PrefixLength -ge 32) {
+            throw 'Gateway is not assigned to the WSL NAT adapter.'
+        }
+        $local = ([Net.IPAddress]::Parse($Gateway)).GetAddressBytes()
+        $remote = ([Net.IPAddress]::Parse($Guest)).GetAddressBytes()
+        for ($bit = 0; $bit -lt $adapter.PrefixLength; $bit++) {
+            $index = [int][Math]::Floor($bit / 8)
+            $mask = 128 -shr ($bit % 8)
+            if (($local[$index] -band $mask) -ne ($remote[$index] -band $mask)) {
+                throw 'Guest is outside the WSL NAT subnet.'
+            }
+        }
 
-    $owned = Get-OwnedPortProxy
-    if ($owned -and $owned -ne $Gateway) { Remove-OwnedPortProxy }
-    $current = Get-PortTarget $Gateway
-    $listeners = Get-PortListeners
-    $anyListener = $listeners | Where-Object { $_.Address.ToString() -in @('0.0.0.0', '::') }
-    if ((Get-PortTarget '0.0.0.0') -or (Get-PortTarget '*') -or $anyListener) {
-        throw 'A wildcard listener already uses port 20808.'
-    }
-    if ($current -and $current -ne $target) { throw 'A conflicting PortProxy entry already exists.' }
-    $listening = $listeners | Where-Object { $_.Address.ToString() -eq $Gateway }
-    if (-not $current -and $listening) { throw 'A conflicting listener already uses the WSL gateway port.' }
+        $phase = 'portproxy'
+        $owned = Get-OwnedPortProxy
+        if ($owned -and $owned -ne $Gateway) { Remove-OwnedPortProxy }
+        $current = Get-PortTarget $Gateway
+        $listeners = Get-PortListeners
+        $anyListener = $listeners | Where-Object { $_.Address.ToString() -in @('0.0.0.0', '::') }
+        if ((Get-PortTarget '0.0.0.0') -or (Get-PortTarget '*') -or $anyListener) {
+            throw 'A wildcard listener already uses port 20808.'
+        }
+        if ($current -and $current -ne $target) { throw 'A conflicting PortProxy entry already exists.' }
+        $listening = $listeners | Where-Object { $_.Address.ToString() -eq $Gateway }
+        if (-not $current -and $listening) { throw 'A conflicting listener already uses the WSL gateway port.' }
 
-    $firewall = Get-FirewallRule
-    $matches = $false
-    if ($firewall) {
-        $addresses = $firewall | Get-NetFirewallAddressFilter
-        $ports = $firewall | Get-NetFirewallPortFilter
-        $interfaces = $firewall | Get-NetFirewallInterfaceFilter
-        $matches = (
-            $firewall.Enabled -eq 'True' -and $firewall.Direction -eq 'Inbound' -and
-            $firewall.Action -eq 'Allow' -and $firewall.Profile -eq 'Any' -and
-            $firewall.EdgeTraversalPolicy -eq 'Block' -and $ports.Protocol -in @('TCP', '6') -and
-            ($ports.LocalPort -join ',') -eq '20808' -and ($ports.RemotePort -join ',') -eq 'Any' -and
-            (($addresses.LocalAddress -join ',') -replace '/32$') -eq $Gateway -and
-            (($addresses.RemoteAddress -join ',') -replace '/32$') -eq $Guest -and
-            ($interfaces.InterfaceAlias -join ',') -eq $adapter.InterfaceAlias
-        )
-    }
-    if (-not $matches) {
-        if ($firewall) { $firewall | Remove-NetFirewallRule }
-        New-NetFirewallRule -PolicyStore PersistentStore -Name $ruleName -DisplayName 'max2tg WSL to Happ' -Enabled True -Direction Inbound -Action Allow -Profile Any -EdgeTraversalPolicy Block -InterfaceAlias $adapter.InterfaceAlias -Protocol TCP -LocalPort 20808 -LocalAddress $Gateway -RemoteAddress $Guest | Out-Null
-    }
+        $phase = 'firewall'
+        $firewall = Get-FirewallRule
+        $matches = $false
+        if ($firewall) {
+            $addresses = $firewall | Get-NetFirewallAddressFilter
+            $ports = $firewall | Get-NetFirewallPortFilter
+            $interfaces = $firewall | Get-NetFirewallInterfaceFilter
+            $matches = (
+                $firewall.Enabled -eq 'True' -and $firewall.Direction -eq 'Inbound' -and
+                $firewall.Action -eq 'Allow' -and $firewall.Profile -eq 'Any' -and
+                $firewall.EdgeTraversalPolicy -eq 'Block' -and $ports.Protocol -in @('TCP', '6') -and
+                ($ports.LocalPort -join ',') -eq '20808' -and ($ports.RemotePort -join ',') -eq 'Any' -and
+                (($addresses.LocalAddress -join ',') -replace '/32$') -eq $Gateway -and
+                (($addresses.RemoteAddress -join ',') -replace '/32$') -eq $Guest -and
+                ($interfaces.InterfaceAlias -join ',') -eq $adapter.InterfaceAlias
+            )
+        }
+        if (-not $matches) {
+            if ($firewall) { $firewall | Remove-NetFirewallRule }
+            New-NetFirewallRule -PolicyStore PersistentStore -Name $ruleName -DisplayName 'max2tg WSL to Happ' -Enabled True -Direction Inbound -Action Allow -Profile Any -EdgeTraversalPolicy Block -InterfaceAlias $adapter.InterfaceAlias -Protocol TCP -LocalPort 20808 -LocalAddress $Gateway -RemoteAddress $Guest | Out-Null
+        }
 
-    if ((Get-Service -Name iphlpsvc).Status -ne 'Running') { Start-Service -Name iphlpsvc }
-    if (-not $current) {
-        # Record ownership before mutation so uninstall can recover after an interruption.
-        [IO.File]::WriteAllText($ownedFile, $Gateway)
-        Invoke-PortProxy 'add' $Gateway
-    } elseif (-not $listening) {
-        Invoke-PortProxy 'set' $Gateway
+        $phase = 'ip-helper'
+        if ((Get-Service -Name iphlpsvc).Status -ne 'Running') { Start-Service -Name iphlpsvc }
+        $phase = 'portproxy'
+        if (-not $current) {
+            # Record ownership before mutation so uninstall can recover after an interruption.
+            [IO.File]::WriteAllText($ownedFile, $Gateway)
+            Invoke-PortProxy 'add' $Gateway
+        } elseif (-not $listening) {
+            Invoke-PortProxy 'set' $Gateway
+        }
+        if ((Get-PortTarget $Gateway) -ne $target) { throw 'PortProxy entry could not be verified.' }
+    } catch {
+        $_.Exception.Data['max2tg-network-stage'] = $phase
+        throw
     }
-    if ((Get-PortTarget $Gateway) -ne $target) { throw 'PortProxy entry could not be verified.' }
+}
+
+function Get-NetworkHeartbeatReply([string]$Message) {
+    if ($Message -ceq 'route unavailable') {
+        return @{ Reply = 'blocked'; Event = 'network-wsl-route-unavailable' }
+    }
+    if ($Message -cnotmatch '^route (?<gateway>[0-9.]+) (?<guest>[0-9.]+)$') { return }
+    $gateway = $Matches.gateway
+    $guest = $Matches.guest
+    try {
+        # Reconcile even when the address pair is identical to the previous heartbeat.
+        Sync-Network $gateway $guest
+        return @{ Reply = "ready $gateway $guest"; Event = 'network-ready' }
+    } catch {
+        # Never log an error message or an IP address. Only the stage is public.
+        $phase = $_.Exception.Data['max2tg-network-stage']
+        if ($phase -notin @('wsl-route', 'portproxy', 'firewall', 'ip-helper')) { $phase = 'unknown' }
+        return @{ Reply = 'blocked'; Event = "network-setup-failed-$phase" }
+    }
 }
 
 function New-WorkerProcess($Config) {
@@ -208,42 +237,31 @@ function Invoke-Worker($Config) {
         $line = $process.StandardOutput.ReadLineAsync()
         $routeTimer = [Diagnostics.Stopwatch]::StartNew()
         $networkState = ''
-        while (-not (Test-Path -LiteralPath $stopFile) -and -not $process.HasExited) {
-            if ($routeTimer.Elapsed.TotalSeconds -ge 45) { throw 'WSL route heartbeat expired.' }
+        while (-not (Test-Path -LiteralPath $stopFile)) {
+            if ($routeTimer.Elapsed.TotalSeconds -ge 45) {
+                Write-Event 'wsl-route-heartbeat-expired'
+                throw 'WSL route heartbeat expired.'
+            }
             if (-not $line.Wait(500)) { continue }
             $message = $line.Result
             if ($null -eq $message) { break }
-
-            if ($message -cmatch '^route (?<gateway>[0-9.]+) (?<guest>[0-9.]+)$') {
-                $gateway = $Matches.gateway
-                $guest = $Matches.guest
-                try {
-                    Sync-Network $gateway $guest
-                    $reply = "ready $gateway $guest"
-                    $state = 'network-ready'
-                } catch {
-                    $reply = 'blocked'
-                    $state = 'network-setup-failed'
-                }
-            } elseif ($message -ceq 'route unavailable') {
-                $reply = 'blocked'
-                $state = 'network-wsl-route-unavailable'
-            } elseif ($message -cmatch '^state (waiting-network|waiting-telegram|telegram-unavailable|bot-running|bot-exited)$') {
-                Write-Event $Matches[1]
-                $line = $process.StandardOutput.ReadLineAsync()
-                continue
-            } else {
-                $line = $process.StandardOutput.ReadLineAsync()
-                continue
-            }
-
-            $process.StandardInput.WriteLine($reply)
-            $routeTimer.Restart()
-            if ($state -ne $networkState) {
-                Write-Event $state
-                $networkState = $state
-            }
             $line = $process.StandardOutput.ReadLineAsync()
+
+            if ($message -clike 'route *' -and -not $process.HasExited) {
+                $heartbeat = Get-NetworkHeartbeatReply $message
+                if (-not $heartbeat) { continue }
+                # Both ready and blocked renew the WSL worker lease.
+                $process.StandardInput.WriteLine($heartbeat.Reply)
+                $routeTimer.Restart()
+                if ($heartbeat.Event -ne $networkState) {
+                    Write-Event $heartbeat.Event
+                    $networkState = $heartbeat.Event
+                }
+            } elseif ($message -cmatch '^state (waiting-network|waiting-telegram|telegram-unavailable|bot-running|bot-exited|wsl-control-closed|wsl-control-invalid|wsl-lease-expired|wsl-worker-error)$') {
+                Write-Event $Matches[1]
+            } elseif ($message -cmatch '^diagnostic (max-authorized|max-connection-failed|max-reconnecting|telegram-polling-error|telegram-rate-limited|telegram-send-failed|telegram-send-timeout)$') {
+                Write-Event $Matches[1]
+            }
         }
     } catch {
         # An authorization exit can close the pipe while a network reply is in flight.
@@ -375,7 +393,7 @@ switch ($Command) {
             while (-not (Test-Path -LiteralPath $stopFile)) {
                 $watch = [Diagnostics.Stopwatch]::StartNew()
                 $exitCode = $null
-                try { $exitCode = Invoke-Worker $config } catch {}
+                try { $exitCode = Invoke-Worker $config } catch { Write-Event 'wsl-control-error' }
                 if (Test-Path -LiteralPath $stopFile) { break }
                 if ($exitCode -eq $authRequiredExitCode) {
                     Write-Event 'max-auth-required'

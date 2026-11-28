@@ -6,7 +6,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile(
 )
 if ($errorsFound) { throw ($errorsFound | Out-String) }
 $functions = $ast.EndBlock.Statements | Where-Object {
-    $_.Name -in @('Test-IPv4', 'Get-OwnedPortProxy', 'Remove-OwnedPortProxy', 'Sync-Network')
+    $_.Name -in @('Test-IPv4', 'Get-OwnedPortProxy', 'Remove-OwnedPortProxy', 'Sync-Network', 'Get-NetworkHeartbeatReply')
 }
 foreach ($functionAst in $functions) { . ([scriptblock]::Create($functionAst.Extent.Text)) }
 
@@ -17,10 +17,13 @@ $script:proxyEntries = @{}
 $script:missingListener = $null
 $script:firewall = $null
 $script:firewallWrites = 0
+$script:failFirewallOnce = $false
+$script:adapterReads = 0
 $script:portWrites = 0
 $ownedFile = Join-Path ([IO.Path]::GetTempPath()) ('max2tg-test-' + [guid]::NewGuid())
 
 function Get-NetIPAddress($AddressFamily, $IPAddress) {
+    $script:adapterReads++
     [pscustomobject]@{ InterfaceAlias = 'vEthernet (WSL)'; PrefixLength = 24 }
 }
 function Get-PortListeners {
@@ -57,6 +60,10 @@ function Remove-NetFirewallRule {
 }
 function New-NetFirewallRule($Name, $LocalAddress, $RemoteAddress, $InterfaceAlias, $LocalPort, $Protocol) {
     $script:firewallWrites++
+    if ($script:failFirewallOnce) {
+        $script:failFirewallOnce = $false
+        throw 'simulated-sensitive-error-detail'
+    }
     $script:firewall = [pscustomobject]@{
         Enabled = 'True'; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Any'
         EdgeTraversalPolicy = 'Block'
@@ -105,6 +112,19 @@ try {
     $blocked = $false
     try { Sync-Network $gateway '198.51.100.2' } catch { $blocked = $_.Exception.Message -like '*wildcard*' }
     Assert-True ($blocked -and $script:portWrites -eq $before) 'Wildcard conflict did not prevent new writes.'
+    $script:proxyEntries.Remove('0.0.0.0')
+    $script:firewall = $null
+    $script:failFirewallOnce = $true
+    $heartbeat = "route $gateway 198.51.100.2"
+    $before = $script:adapterReads
+    $failed = Get-NetworkHeartbeatReply $heartbeat
+    Assert-True ($failed.Reply -eq 'blocked' -and $failed.Event -eq 'network-setup-failed-firewall') 'Network failure did not return a safe retry event.'
+    for ($i = 0; $i -lt 33; $i++) {
+        $recovered = Get-NetworkHeartbeatReply $heartbeat
+        Assert-True ($recovered.Reply -eq "ready $gateway 198.51.100.2" -and $recovered.Event -eq 'network-ready') 'An unchanged heartbeat failed to reconcile the configuration.'
+    }
+    Assert-True ($script:adapterReads -eq ($before + 34)) 'Repeated unchanged heartbeats skipped configuration checks.'
+    Assert-True ($script:firewall -and $script:proxyEntries[$gateway] -eq $target) 'The same route did not restore Firewall and PortProxy.'
     Write-Output 'PowerShell network reconciliation tests passed.'
 } finally {
     if (Test-Path -LiteralPath $ownedFile) { Remove-Item -LiteralPath $ownedFile }

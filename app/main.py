@@ -21,6 +21,23 @@ threading.stack_size(524288)
 
 log = logging.getLogger("max2tg")
 
+_PRIVATE_EVENTS = frozenset({
+    "max-authorized",
+    "max-connection-failed",
+    "max-reconnecting",
+    "telegram-polling-error",
+    "telegram-rate-limited",
+    "telegram-send-failed",
+    "telegram-send-timeout",
+})
+
+
+class PrivateDiagnostics(logging.Handler):
+    def emit(self, record):
+        event = getattr(record, "diagnostic_event", None)
+        if isinstance(event, str) and event in _PRIVATE_EVENTS:
+            print(f"diagnostic {event}", flush=True)
+
 
 def _log_polling_error(error: Exception) -> None:
     """Report a polling failure.
@@ -32,10 +49,16 @@ def _log_polling_error(error: Exception) -> None:
     NB: BadRequest subclasses NetworkError but is never transient, hence excluded.
     """
     if isinstance(error, NetworkError) and not isinstance(error, BadRequest):
-        log.warning("Telegram polling error: %s: %s", type(error).__name__, error)
+        log.warning(
+            "Telegram polling error: %s: %s", type(error).__name__, error,
+            extra={"diagnostic_event": "telegram-polling-error"},
+        )
         log.debug("Telegram polling error detail", exc_info=error)
     else:
-        log.error("Telegram polling error! %s", error, exc_info=error)
+        log.error(
+            "Telegram polling error! %s", error, exc_info=error,
+            extra={"diagnostic_event": "telegram-polling-error"},
+        )
 
 
 class _SyncExecutor(ThreadPoolExecutor):
@@ -64,7 +87,7 @@ async def main() -> int:
     settings = load_settings()
 
     if os.environ.get("MAX2TG_PRIVATE_LOGS") == "1":
-        logging.basicConfig(handlers=[logging.NullHandler()], force=True)
+        logging.basicConfig(level=logging.INFO, handlers=[PrivateDiagnostics()], force=True)
     else:
         level = logging.DEBUG if settings.debug else logging.INFO
         fmt = logging.Formatter("%(asctime)s [%(name)s] %(levelname)s: %(message)s")

@@ -105,3 +105,18 @@ async def test_auth_rejection_notifies_once_and_blocks_same_token(
     assert len(markers) == 1
     assert settings.max_token not in markers[0].name
     assert markers[0].read_bytes() == b""
+
+
+def test_private_diagnostics_do_not_render_message_arguments_or_exception(capsys):
+    logger = logging.Logger("test-private-diagnostics")
+    logger.addHandler(entrypoint.PrivateDiagnostics())
+    try:
+        raise RuntimeError("exception-sensitive-value")
+    except RuntimeError:
+        logger.exception(
+            "Request payload: %s", "payload-sensitive-value",
+            extra={"diagnostic_event": "telegram-send-failed"},
+        )
+    logger.error("unlisted-sensitive-value")
+    logger.error("message", extra={"diagnostic_event": "unknown-sensitive-value"})
+    assert capsys.readouterr().out == "diagnostic telegram-send-failed\n"
