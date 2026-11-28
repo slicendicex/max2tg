@@ -255,6 +255,10 @@ class MaxMessage:
     update_time: Any = None
 
 
+class MaxAuthorizationError(Exception):
+    """The server ended the MAX session or rejected its login token."""
+
+
 class MaxClient:
     WS_URL = "wss://api.oneme.ru/websocket"
     HEARTBEAT_SEC = 30
@@ -274,6 +278,7 @@ class MaxClient:
         self._my_id = None
         self._on_ready_cb = None
         self._on_message_cb = None
+        self._callback_tasks: set[asyncio.Task] = set()
         self._heartbeat_task: asyncio.Task | None = None
         self._session: aiohttp.ClientSession | None = None
         self._dispatch_counter = 0
@@ -393,6 +398,12 @@ class MaxClient:
                                 log.warning("WebSocket closed/error: %s", msg.type)
                                 break
 
+                except MaxAuthorizationError:
+                    tasks = tuple(self._callback_tasks)
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
                 except Exception:
                     log.exception("Connection error")
 
@@ -447,6 +458,14 @@ class MaxClient:
         seq = data.get("seq")
         payload = data.get("payload", {})
 
+        if op == OpCode.LOGOUT:
+            raise MaxAuthorizationError("MAX ended the session")
+        if op == OpCode.AUTH_SNAPSHOT and cmd == 3 and isinstance(payload, dict):
+            for field in ("error", "code", "errorCode", "message"):
+                value = payload.get(field)
+                if isinstance(value, str) and value.casefold() in {"fail_login_token", "auth.token.invalid"}:
+                    raise MaxAuthorizationError("MAX rejected the login token")
+
         # cmd=1 is a response to our request — resolve the pending future
         if cmd == 1 and seq in self._pending:
             fut = self._pending.pop(seq)
@@ -486,8 +505,7 @@ class MaxClient:
                     self._dump_json("snapshot.json", payload)
 
                 if self._on_ready_cb:
-                    task = asyncio.create_task(self._on_ready_cb(payload))
-                    task.add_done_callback(_log_task_exception)
+                    self._start_callback(self._on_ready_cb(payload))
 
             elif op == OpCode.DISPATCH:
                 self._dispatch_counter += 1
@@ -540,8 +558,13 @@ class MaxClient:
                 and ((not self.chat_ids) or (msg.chat_id in self.chat_ids))
                 and msg.chat_id not in self.exclude_chat_ids
                 and msg.update_time is None):
-                task = asyncio.create_task(self._on_message_cb(msg))
-                task.add_done_callback(_log_task_exception)
+                self._start_callback(self._on_message_cb(msg))
+
+    def _start_callback(self, coroutine):
+        task = asyncio.create_task(coroutine)
+        self._callback_tasks.add(task)
+        task.add_done_callback(self._callback_tasks.discard)
+        task.add_done_callback(_log_task_exception)
 
     # ── WebSocket RPC: fetch contacts ──────────────────────────────
 

@@ -10,7 +10,10 @@ from telegram import Update
 from telegram.error import BadRequest, NetworkError
 
 from app.config import load_settings
+from app.max_auth import AUTH_REQUIRED_EXIT_CODE, is_rejected, remember_rejected
+from app.max_client import MaxAuthorizationError
 from app.max_listener import create_max_client
+from app.process_lock import acquire
 from app.tg_handler import build_tg_app
 from app.tg_sender import TelegramSender
 
@@ -54,33 +57,40 @@ class _SyncExecutor(ThreadPoolExecutor):
         return f
 
 
-async def main():
+async def main() -> int:
     loop = asyncio.get_running_loop()
     loop.set_default_executor(_SyncExecutor())
 
     settings = load_settings()
 
-    level = logging.DEBUG if settings.debug else logging.INFO
-    fmt = logging.Formatter("%(asctime)s [%(name)s] %(levelname)s: %(message)s")
+    if os.environ.get("MAX2TG_PRIVATE_LOGS") == "1":
+        logging.basicConfig(handlers=[logging.NullHandler()], force=True)
+    else:
+        level = logging.DEBUG if settings.debug else logging.INFO
+        fmt = logging.Formatter("%(asctime)s [%(name)s] %(levelname)s: %(message)s")
 
-    console_handler = logging.StreamHandler()
-    console_handler.setFormatter(fmt)
+        console_handler = logging.StreamHandler()
+        console_handler.setFormatter(fmt)
 
-    log_dir = os.environ.get("LOG_DIR", "logs")
-    os.makedirs(log_dir, exist_ok=True)
-    file_handler = RotatingFileHandler(
-        filename=os.path.join(log_dir, "max2tg.log"),
-        maxBytes=10 * 1024 * 1024,  # 10 MB
-        backupCount=5,
-        encoding="utf-8",
-    )
-    file_handler.setFormatter(fmt)
+        log_dir = os.environ.get("LOG_DIR", "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        file_handler = RotatingFileHandler(
+            filename=os.path.join(log_dir, "max2tg.log"),
+            maxBytes=10 * 1024 * 1024,  # 10 MB
+            backupCount=5,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(fmt)
 
-    logging.basicConfig(level=level, handlers=[console_handler, file_handler], force=True)
+        logging.basicConfig(level=level, handlers=[console_handler, file_handler], force=True)
     logging.getLogger("aiohttp").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("telegram").setLevel(logging.WARNING if not settings.debug else logging.DEBUG)
+
+    if is_rejected(settings.max_token):
+        log.error("MAX requires a fresh login token. Update MAX_TOKEN and restart.")
+        return AUTH_REQUIRED_EXIT_CODE
 
     log.info("Debug mode: %s", "ON" if settings.debug else "OFF")
 
@@ -127,22 +137,51 @@ async def main():
         log.info("Reply to Max disabled (REPLY_ENABLED=false)")
 
     log.info("Starting Max listener...")
+    auth_required = False
     try:
         await client.run()
+    except MaxAuthorizationError as error:
+        auth_required = True
+        log.error("%s. Update MAX_TOKEN and restart.", error)
+        try:
+            remember_rejected(settings.max_token)
+        except OSError:
+            log.error("Could not save the MAX authorization state.")
+        try:
+            async with asyncio.timeout(30):
+                await sender.send(
+                    "⚠️ <b>MAX:</b> сессия завершена или токен отклонён. "
+                    "Повторно войдите в MAX, обновите MAX_TOKEN и перезапустите max2tg."
+                )
+        except Exception:
+            log.warning("Could not send the MAX authorization notification.")
     finally:
         log.info("Shutting down...")
-        if tg_app:
-            await tg_app.updater.stop()
-            await tg_app.stop()
-            await tg_app.shutdown()
-        await sender.stop()
+        try:
+            try:
+                if tg_app:
+                    await tg_app.updater.stop()
+                    await tg_app.stop()
+                    await tg_app.shutdown()
+            finally:
+                await sender.stop()
+        except Exception:
+            if not auth_required:
+                raise
+            log.warning("Could not shut down Telegram cleanly after MAX authorization ended.")
+    return AUTH_REQUIRED_EXIT_CODE if auth_required else 0
 
 
 if __name__ == "__main__":
+    instance_lock = acquire()
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
-        loop.run_until_complete(main())
+        exit_code = loop.run_until_complete(main())
+        if exit_code == AUTH_REQUIRED_EXIT_CODE and os.environ.get("MAX2TG_HOLD_ON_AUTH_FAILURE") == "1":
+            # Keep Docker's restart policy without running MAX or Telegram after rejection.
+            loop.run_until_complete(asyncio.Event().wait())
+        raise SystemExit(exit_code)
     except KeyboardInterrupt:
         log.info("Stopped.")
     finally:
