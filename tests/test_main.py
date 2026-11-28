@@ -1,11 +1,16 @@
 """Tests for app/main.py — polling error logging."""
 
 import logging
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from telegram.error import BadRequest, Forbidden, InvalidToken, NetworkError, TimedOut
 
+from app import main as entrypoint
+from app.config import Settings
 from app.main import _log_polling_error
+from app.max_auth import AUTH_REQUIRED_EXIT_CODE, is_rejected
+from app.max_client import MaxAuthorizationError
 
 
 def _records(caplog, level):
@@ -60,3 +65,58 @@ class TestLogPollingError:
         assert len(errors) == 1
         assert errors[0].exc_info is not None
         assert not _records(caplog, logging.WARNING)
+
+
+@pytest.mark.parametrize("notification_fails", [False, True])
+async def test_auth_rejection_notifies_once_and_blocks_same_token(
+    monkeypatch, tmp_path, notification_fails,
+):
+    monkeypatch.setenv("LOG_DIR", str(tmp_path))
+    monkeypatch.setenv("MAX2TG_PRIVATE_LOGS", "1")
+    monkeypatch.setattr(logging, "basicConfig", Mock())
+    sender = AsyncMock()
+    if notification_fails:
+        sender.send.side_effect = OSError("Telegram unavailable")
+        sender.stop.side_effect = OSError("Telegram shutdown failed")
+    sender_factory = Mock(return_value=sender)
+    monkeypatch.setattr(entrypoint, "TelegramSender", sender_factory)
+    max_client = AsyncMock()
+    max_client.run.side_effect = MaxAuthorizationError("MAX ended the session")
+    client_factory = Mock(return_value=max_client)
+    monkeypatch.setattr(entrypoint, "create_max_client", client_factory)
+    settings = Settings(
+        max_token="dummy-rejected-token", max_device_id="device",
+        tg_bot_token="dummy-telegram-token", tg_chat_id="1",
+    )
+    monkeypatch.setattr(entrypoint, "load_settings", lambda: settings)
+
+    assert await entrypoint.main() == AUTH_REQUIRED_EXIT_CODE
+    assert is_rejected(settings.max_token)
+    assert not is_rejected("fresh-token")
+    assert await entrypoint.main() == AUTH_REQUIRED_EXIT_CODE
+
+    client_factory.assert_called_once()
+    sender_factory.assert_called_once()
+    sender.send.assert_awaited_once()
+    assert "Повторно войдите" in sender.send.await_args.args[0]
+    assert settings.max_token not in sender.send.await_args.args[0]
+    sender.stop.assert_awaited_once()
+    markers = list((tmp_path / "max-auth").iterdir())
+    assert len(markers) == 1
+    assert settings.max_token not in markers[0].name
+    assert markers[0].read_bytes() == b""
+
+
+def test_private_diagnostics_do_not_render_message_arguments_or_exception(capsys):
+    logger = logging.Logger("test-private-diagnostics")
+    logger.addHandler(entrypoint.PrivateDiagnostics())
+    try:
+        raise RuntimeError("exception-sensitive-value")
+    except RuntimeError:
+        logger.exception(
+            "Request payload: %s", "payload-sensitive-value",
+            extra={"diagnostic_event": "telegram-send-failed"},
+        )
+    logger.error("unlisted-sensitive-value")
+    logger.error("message", extra={"diagnostic_event": "unknown-sensitive-value"})
+    assert capsys.readouterr().out == "diagnostic telegram-send-failed\n"

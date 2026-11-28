@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from app.max_client import (
     APP_VERSION,
+    MaxAuthorizationError,
     MaxClient,
     MaxMessage,
     OpCode,
@@ -320,6 +321,59 @@ class TestHelloPayload:
         assert decode_frame(frame)["payload"] == client._hello_payload()
 
 
+@pytest.mark.parametrize(
+    ("opcode", "cmd", "payload"),
+    [
+        (OpCode.LOGOUT, 0, {}),
+        (OpCode.AUTH_SNAPSHOT, 3, {"error": "FAIL_LOGIN_TOKEN"}),
+        (OpCode.AUTH_SNAPSHOT, 3, {"error": "auth.token.invalid"}),
+        (OpCode.AUTH_SNAPSHOT, 3, {"code": "FAIL_LOGIN_TOKEN"}),
+    ],
+)
+async def test_terminal_auth_event_closes_connection_without_reconnect(opcode, cmd, payload):
+    client = _make_client()
+    ws = _FakeWebSocket([
+        SimpleNamespace(
+            type=aiohttp.WSMsgType.BINARY,
+            data=encode_frame(cmd=1, seq=0, opcode=OpCode.HANDSHAKE, payload={}),
+        ),
+        SimpleNamespace(
+            type=aiohttp.WSMsgType.BINARY,
+            data=encode_frame(cmd=1, seq=1, opcode=OpCode.AUTH_SNAPSHOT, payload={}),
+        ),
+        SimpleNamespace(
+            type=aiohttp.WSMsgType.BINARY,
+            data=encode_frame(cmd=cmd, seq=1, opcode=opcode, payload=payload),
+        ),
+    ])
+    if opcode == OpCode.AUTH_SNAPSHOT:
+        # The server rejected the first login request.
+        ws.messages.pop(1)
+    session = _FakeClientSession(ws)
+    disconnect = client.on_disconnect(AsyncMock())
+    ready = client.on_ready(AsyncMock())
+
+    with patch("app.max_client.aiohttp.ClientSession", return_value=session):
+        with pytest.raises(MaxAuthorizationError):
+            await asyncio.wait_for(client.run(), timeout=1)
+
+    assert session.ws_connect_calls == 1
+    assert [decode_frame(frame)["opcode"] for frame in ws.sent] == [
+        OpCode.HANDSHAKE, OpCode.AUTH_SNAPSHOT,
+    ]
+    disconnect.assert_not_awaited()
+    ready.assert_not_awaited()
+    assert not client._callback_tasks
+
+
+async def test_auth_error_for_another_opcode_is_not_terminal():
+    client = _make_client()
+    await client._handle({
+        "opcode": OpCode.SEND_MESSAGE, "cmd": 3, "seq": 7,
+        "payload": {"error": "FAIL_LOGIN_TOKEN"},
+    })
+
+
 class TestUnclaimedErrorResponse:
     """An error reply nobody waits for (hello, auth) must not vanish silently."""
 
@@ -331,13 +385,13 @@ class TestUnclaimedErrorResponse:
                 "opcode": OpCode.AUTH_SNAPSHOT,
                 "cmd": 3,
                 "seq": 7,
-                "payload": {"error": "auth.token.invalid"},
+                "payload": {"error": "auth.temporarily.unavailable"},
             })
 
         errors = [r for r in caplog.records
                   if r.levelno == logging.WARNING and "<<< ERROR" in r.message]
         assert errors, "unclaimed cmd=3 response must reach the log"
-        assert "auth.token.invalid" in errors[0].message
+        assert "auth.temporarily.unavailable" in errors[0].message
 
     @pytest.mark.asyncio
     async def test_event_is_not_mistaken_for_error(self, caplog):
