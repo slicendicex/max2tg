@@ -30,8 +30,8 @@ FRAME_PROTO = 10
 FRAME_LZ4_THRESHOLD = 32
 
 
-def normalize_contact_id(value: Any) -> int | None:
-    """Return a nonzero signed 64-bit contact ID, or None for invalid input."""
+def normalize_max_id(value: Any) -> int | None:
+    """Return a nonzero signed 64-bit identifier, or None for invalid input."""
     if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,19}", value):
         value = int(value)
     if type(value) is int and value != 0 and -(1 << 63) <= value < (1 << 63):
@@ -631,7 +631,7 @@ class MaxClient:
 
     async def fetch_contacts(self, contact_ids: list[Any]) -> dict:
         """Fetch contact info via WS opcode 32 for valid contact IDs."""
-        ids = [contact_id for value in contact_ids if (contact_id := normalize_contact_id(value)) is not None]
+        ids = [contact_id for value in contact_ids if (contact_id := normalize_max_id(value)) is not None]
         if not ids:
             return {}
         resp = await self.cmd(OpCode.CONTACT_GET, {"contactIds": ids})

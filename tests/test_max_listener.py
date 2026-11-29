@@ -427,7 +427,7 @@ async def test_media_rpc_wire_types_and_connection(kind, id_key, media_opcode, v
     sender = AsyncMock()
     sender.send_video.side_effect = deliver
     sender.send_document.side_effect = deliver
-    client = create_max_client("dummy-token", "fixture-device", sender)
+    client = create_max_client("dummy-token", "fixture-device", sender, forward_channels=True)
     client.download_file = AsyncMock(return_value=b"fixture data")
     client.on_disconnect(on_disconnect)
     client.RECONNECT_SEC = 60
@@ -578,7 +578,7 @@ async def test_reply_without_senders_keeps_text_and_quote():
     client = create_max_client("dummy-token", "fixture-device", sender)
     client._ws = MagicMock(closed=False, send_bytes=AsyncMock())
     client._my_id = 1
-    await client._on_ready_cb({"chats": [{"id": -8, "title": "Канал"}]})
+    await client._on_ready_cb({"chats": [{"id": -8, "type": "CHAT", "title": "Чат"}]})
     sender.send.reset_mock()
 
     client.process_message({"chatId": -8, "message": {
@@ -593,7 +593,7 @@ async def test_reply_without_senders_keeps_text_and_quote():
 
     client._ws.send_bytes.assert_not_awaited()
     sender.send.assert_awaited_once_with(
-        "💬 <b>Канал</b>\n↩ <b>Ответ на Другой &lt;канал&gt;</b>\n<blockquote>цитата\n</blockquote>текст",
+        "💬 <b>Чат</b>\n↩ <b>Ответ на Другой &lt;канал&gt;</b>\n<blockquote>цитата\n</blockquote>текст",
         reply_markup=None,
     )
 
@@ -604,3 +604,196 @@ def _decode_client_frame(frame):
     if compression:
         body = lz4.block.decompress(body, uncompressed_size=len(body) * compression)
     return opcode, seq, msgpack.unpackb(body, raw=False)
+
+
+@pytest.mark.parametrize("source", ["snapshot", "dispatch", "chat_info_list", "chat_info_single"])
+async def test_channel_post_is_filtered_before_contact_and_media(source):
+    sender = AsyncMock()
+    client = create_max_client("dummy-token", "fixture-device", sender, max_chat_ids="123")
+    client.download_file = AsyncMock()
+    requests = []
+    channel = {"id": 123, "type": "CHANNEL", "title": "Канал", "participants": {"7": 0}}
+    from_rpc = source.startswith("chat_info")
+
+    async def send_frame(frame):
+        opcode, seq, payload = _decode_client_frame(frame)
+        requests.append((opcode, payload))
+        assert opcode == OpCode.CHAT_GET
+        # Let the other publication arrive while this lookup is still in flight.
+        await asyncio.sleep(0)
+        info = {"chat": channel} if source == "chat_info_single" else {"chats": [channel]}
+        await client._handle({"opcode": opcode, "seq": seq, "cmd": 1, "payload": info})
+
+    client._ws = MagicMock(closed=False, send_bytes=AsyncMock(side_effect=send_frame))
+    client._my_id = 1
+    await client._on_ready_cb({"chats": [channel] if source == "snapshot" else []})
+    sender.send.reset_mock()
+    for message_id in (10, 11):
+        payload = {"chatId": 123, "message": {
+            "id": message_id, "sender": 7, "text": "публикация",
+            "attaches": [{"_type": "PHOTO", "url": "https://example.invalid/photo"}],
+        }}
+        if source == "dispatch":
+            payload["chat"] = channel
+        client.process_message(payload)
+    await asyncio.gather(*client._callback_tasks)
+
+    assert requests == ([(OpCode.CHAT_GET, {"chatIds": [123]})] if from_rpc else [])
+    sender.send.assert_not_awaited()
+    sender.send_photo.assert_not_awaited()
+    client.download_file.assert_not_awaited()
+
+
+async def test_forwarded_channel_post_uses_receiving_dialog():
+    sender = AsyncMock()
+    client = create_max_client("dummy-token", "fixture-device", sender)
+    client.cmd = AsyncMock()
+    client.download_file = AsyncMock(return_value=b"photo")
+    await client._on_ready_cb({
+        "chats": [{"id": 123, "type": "CHANNEL"}, {"id": -8, "type": "DIALOG"}],
+    })
+    client.process_message({"chatId": -8, "message": {
+        "id": 10, "text": "смотри", "link": {
+            "type": "FORWARD", "chatId": 123, "chatName": "Канал",
+            "message": {"text": "новость", "attaches": [
+                {"_type": "PHOTO", "url": "https://example.invalid/photo"},
+            ]},
+        },
+    }})
+    await asyncio.gather(*client._callback_tasks)
+
+    client.cmd.assert_not_awaited()
+    sender.send_photo.assert_awaited_once()
+    assert "Переслано от Канал" in sender.send_photo.await_args.kwargs["caption"]
+    assert "новость" in sender.send_photo.await_args.kwargs["caption"]
+    assert "смотри" in sender.send.await_args.args[0]
+
+
+@pytest.mark.parametrize("forward_channels, allowed, excluded, delivered", [
+    (True, None, None, True),
+    (True, "-8", "-8", False),
+    (True, "123", None, False),
+    (False, "-8", None, False),
+])
+async def test_channel_setting_respects_chat_id_filters(forward_channels, allowed, excluded, delivered):
+    sender = AsyncMock()
+    client = create_max_client(
+        "dummy-token", "fixture-device", sender, max_chat_ids=allowed,
+        exclude_chat_ids=excluded, forward_channels=forward_channels,
+    )
+    client.cmd = AsyncMock()
+    await client._on_ready_cb({"chats": [{"id": -8, "type": "CHANNEL", "title": "Канал"}]})
+    sender.reset_mock()
+    client.process_message({"chatId": -8, "message": {"id": 10, "text": "новость"}})
+    await asyncio.gather(*client._callback_tasks)
+    client.cmd.assert_not_awaited()
+    assert sender.send.await_count == int(delivered)
+
+
+async def test_chat_lookup_retries_before_delivering_first_group_message():
+    sender = AsyncMock()
+    client = create_max_client("dummy-token", "fixture-device", sender)
+    client.cmd = AsyncMock(side_effect=[
+        {"chats": [{"id": 123, "type": "CHAT"}]},
+        {"chats": [{"id": -8, "type": "GROUP_CHAT", "title": "Группа"}]},
+    ])
+    await client._on_ready_cb({})
+    sender.reset_mock()
+    for message_id, text in [(10, "первое сообщение"), (11, "служебное сообщение"), (12, "привет")]:
+        client.process_message({"chatId": -8, "message": {"id": message_id, "text": text}})
+        await asyncio.gather(*client._callback_tasks)
+
+    assert [call.args for call in client.cmd.await_args_list] == [
+        (OpCode.CHAT_GET, {"chatIds": [-8]}),
+        (OpCode.CHAT_GET, {"chatIds": [-8]}),
+    ]
+    assert [call.args[0] for call in sender.send.await_args_list] == [
+        "💬 <b>Группа</b>\nпервое сообщение",
+        "💬 <b>Группа</b>\nслужебное сообщение",
+        "💬 <b>Группа</b>\nпривет",
+    ]
+
+
+@pytest.mark.parametrize("chat_id", [(1 << 53) + 1, (1 << 63) - 1, -(1 << 63)])
+async def test_unknown_chat_messages_share_two_numeric_lookups_and_are_forwarded(chat_id, caplog):
+    sender = AsyncMock()
+    client = create_max_client("dummy-token", "fixture-device", sender)
+    client.download_file = AsyncMock(return_value=b"photo")
+    requests = []
+    lookup_started = asyncio.Event()
+    release_lookup = asyncio.Event()
+
+    async def send_frame(frame):
+        opcode, seq, payload = _decode_client_frame(frame)
+        requests.append((opcode, payload))
+        if len(requests) == 1:
+            lookup_started.set()
+            await release_lookup.wait()
+            reply = {"cmd": 3, "payload": {"error": "fixture.chat.unavailable"}}
+        else:
+            reply = {"cmd": 1, "payload": {"chats": [{"id": chat_id, "type": "UNKNOWN"}]}}
+        await client._handle({"opcode": opcode, "seq": seq, **reply})
+
+    client._ws = MagicMock(closed=False, send_bytes=AsyncMock(side_effect=send_frame))
+    client._my_id = 1
+
+    for message_id, wire_chat_id in [(10, str(chat_id)), (11, chat_id)]:
+        client.process_message({"chatId": wire_chat_id, "message": {
+            "id": message_id, "text": f"сообщение {message_id}",
+            "attaches": [{"_type": "PHOTO", "url": "https://example.invalid/photo"}],
+        }})
+    await asyncio.wait_for(lookup_started.wait(), timeout=1)
+    assert requests == [(OpCode.CHAT_GET, {"chatIds": [chat_id]})]
+    release_lookup.set()
+    await asyncio.wait_for(asyncio.gather(*client._callback_tasks), timeout=1)
+
+    assert requests == [(OpCode.CHAT_GET, {"chatIds": [chat_id]})] * 2
+    assert all(type(payload["chatIds"][0]) is int for _, payload in requests)
+    assert sorted(call.kwargs["caption"] for call in sender.send_photo.await_args_list) == [
+        f"💬 <b>{chat_id}</b>\nсообщение 10",
+        f"💬 <b>{chat_id}</b>\nсообщение 11",
+    ]
+    warnings = [record for record in caplog.records
+                if getattr(record, "diagnostic_event", None) == "max-chat-type-unavailable"]
+    assert len(warnings) == 2
+    assert all("сообщение" not in record.getMessage() for record in warnings)
+
+
+@pytest.mark.parametrize("forward_channels", [False, True])
+async def test_reconnect_history_applies_channel_filter_and_delivers_personal_message(forward_channels):
+    sender = AsyncMock()
+    client = create_max_client(
+        "dummy-token", "fixture-device", sender, max_chat_ids="123,-8",
+        forward_channels=forward_channels,
+    )
+    client.download_file = AsyncMock(return_value=b"photo")
+    snapshot = {"chats": [{"id": -8, "type": "DIALOG"}]}
+    channel = {"id": 123, "type": "CHANNEL", "title": "Канал"}
+
+    async def cmd(opcode, payload, **kwargs):
+        if opcode == OpCode.GET_MESSAGES:
+            if payload["chatId"] == 123:
+                return {"messages": [{"id": 10, "text": "публикация", "sender": 7, "attaches": [
+                    {"_type": "PHOTO", "url": "https://example.invalid/photo"},
+                ]}]}
+            return {"messages": [{"id": 11, "text": "личное сообщение", "sender": 2}]}
+        if opcode == OpCode.CHAT_GET:
+            assert payload == {"chatIds": [123]}
+            return {"chats": [channel]}
+        assert opcode == OpCode.CONTACT_GET
+        user_id, = payload["contactIds"]
+        return {"contacts": [{"id": user_id, "name": "Алиса" if user_id == 2 else "Канал"}]}
+
+    client.cmd = AsyncMock(side_effect=cmd)
+    await client._on_ready_cb(snapshot)
+    sender.reset_mock()
+    await client._on_ready_cb(snapshot)
+    await asyncio.gather(*client._callback_tasks)
+
+    texts = [call.args[0] for call in sender.send.await_args_list]
+    assert texts == ["✅ <b>Max:</b> соединение восстановлено", "✉ <b>Алиса</b>\nличное сообщение"]
+    contact_ids = [call.args[1]["contactIds"] for call in client.cmd.await_args_list
+                   if call.args[0] == OpCode.CONTACT_GET]
+    assert sorted(contact_ids) == ([[2], [7]] if forward_channels else [[2]])
+    assert sender.send_photo.await_count == int(forward_channels)
+    assert client.download_file.await_count == int(forward_channels)

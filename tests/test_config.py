@@ -141,6 +141,13 @@ class TestLoadSettingsValid:
         s = _load_settings_with_env(_env(MAX_EXCLUDE_CHAT_IDS=""))
         assert s.max_exclude_chat_ids is None
 
+    def test_max_forward_channels_defaults_to_false(self):
+        assert _load_settings_with_env(_env()).max_forward_channels is False
+
+    @pytest.mark.parametrize("value, expected", [("false", False), (" TRUE ", True), ("1", True)])
+    def test_max_forward_channels_setting(self, value, expected):
+        assert _load_settings_with_env(_env(MAX_FORWARD_CHANNELS=value)).max_forward_channels is expected
+
     def test_tg_base_url_none_when_not_set(self):
         s = _load_settings_with_env(_env())
         assert s.tg_base_url is None

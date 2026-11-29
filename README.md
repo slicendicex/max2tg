@@ -72,6 +72,7 @@ cp .env.example .env
 | `MAX_DEVICE_ID` | да           | ID устройства Max                              |
 | `MAX_CHAT_IDS`  | нет          | список ID чатов Max, разделенных запятой       |
 | `MAX_EXCLUDE_CHAT_IDS` | нет   | список ID чатов Max, которые нужно исключить из пересылки, разделенных запятой (если чат есть и в `MAX_CHAT_IDS`, и здесь — он исключается) |
+| `MAX_FORWARD_CHANNELS` | нет | `false` по умолчанию. Включите `true` для прямых публикаций из каналов. Посты, пересланные вам в личном или групповом чате, приходят при любом значении. Если после двух попыток тип нового чата неизвестен, бот перешлёт сообщение и запишет предупреждение в журнал. |
 | `MAX_PROXY`     | нет          | SOCKS5-прокси для подключения к Max (`socks5://host:port`) |
 | `TG_BOT_TOKEN`  | да           | Токен Telegram-бота                            |
 | `TG_CHAT_ID`    | да           | ID чата, куда пересылать сообщения             |
@@ -86,7 +87,7 @@ cp .env.example .env
 
 ### Как узнать ID чата Max (для `MAX_CHAT_IDS` / `MAX_EXCLUDE_CHAT_IDS`)
 
-Запустите бота (можно без `MAX_CHAT_IDS`/`MAX_EXCLUDE_CHAT_IDS` — тогда пересылается всё) и посмотрите в логах при подключении строку:
+Запустите бота (можно без `MAX_CHAT_IDS` и `MAX_EXCLUDE_CHAT_IDS`) и посмотрите в логах при подключении строку:
 
 ```
 Known chats: {100: 'Dev Team', 99: 'DM:55', -758: 'Новости'}
@@ -359,6 +360,7 @@ cp .env.example .env
 | `MAX_DEVICE_ID` | yes | Max device ID |
 | `MAX_CHAT_IDS` | no | Comma-separated list of Max chat IDs to listen to (all chats if unset) |
 | `MAX_EXCLUDE_CHAT_IDS` | no | Comma-separated list of Max chat IDs to exclude from forwarding (a chat listed in both `MAX_CHAT_IDS` and here is excluded) |
+| `MAX_FORWARD_CHANNELS` | no | Defaults to `false`. Set to `true` to forward direct channel posts. Posts shared with you in a dialog or group are delivered with either value. If the chat type is still unknown after two lookup attempts, the bot forwards the message and logs a warning. |
 | `MAX_PROXY` | no | SOCKS5 proxy for connecting to Max (`socks5://host:port`) |
 | `TG_BOT_TOKEN` | yes | Telegram bot token |
 | `TG_CHAT_ID` | yes | Chat ID to forward messages to |
@@ -373,7 +375,7 @@ cp .env.example .env
 
 ### Finding a Max chat ID (for `MAX_CHAT_IDS` / `MAX_EXCLUDE_CHAT_IDS`)
 
-Start the bot (without `MAX_CHAT_IDS`/`MAX_EXCLUDE_CHAT_IDS` it forwards everything) and look for this line in the logs on connect:
+Start the bot (you can leave `MAX_CHAT_IDS` and `MAX_EXCLUDE_CHAT_IDS` unset) and look for this line in the logs on connect:
 
 ```
 Known chats: {100: 'Dev Team', 99: 'DM:55', -758: 'News'}

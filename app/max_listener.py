@@ -305,7 +305,7 @@ def _human_size(n: int) -> str:
 def create_max_client(
     max_token: str, max_device_id: str, sender: TelegramSender, max_chat_ids: str | None = None,
     debug: bool = False, reply_enabled: bool = False, proxy_url: str | None = None,
-    exclude_chat_ids: str | None = None,
+    exclude_chat_ids: str | None = None, forward_channels: bool = False,
 ) -> MaxClient:
     client = MaxClient(token=max_token, device_id=max_device_id, debug=debug, chat_ids=max_chat_ids,
                         proxy_url=proxy_url, exclude_chat_ids=exclude_chat_ids)
@@ -328,7 +328,7 @@ def create_max_client(
     @client.on_ready
     async def handle_ready(snapshot: dict):
         nonlocal _first_connect
-        participant_ids = resolver.load_snapshot(snapshot)
+        participant_ids = resolver.load_snapshot(snapshot, include_channel_participants=forward_channels)
 
         if participant_ids:
             log.info("Batch-resolving %d participants...", len(participant_ids))
@@ -369,6 +369,19 @@ def create_max_client(
 
     @client.on_message
     async def handle_message(msg: MaxMessage):
+        if msg.is_self:
+            return
+        if not forward_channels and msg.chat_id is not None:
+            chat_type = await resolver.resolve_chat_type(msg.chat_id, msg.raw.get("chat"))
+            if chat_type == "CHANNEL":
+                log.debug("Skipping MAX channel publication in chat %s", msg.chat_id)
+                return
+            if chat_type is None:
+                log.warning(
+                    "Forwarding MAX message because chat type is unavailable for %s", msg.chat_id,
+                    extra={"diagnostic_event": "max-chat-type-unavailable"},
+                )
+
         log.info(
             "New message: chat=%s sender=%s is_self=%s text=%r attaches=%d",
             msg.chat_id,
@@ -377,9 +390,6 @@ def create_max_client(
             (msg.text[:80] + "…") if len(msg.text) > 80 else msg.text,
             len(msg.attaches),
         )
-
-        if msg.is_self:
-            return
 
         sender_name = await resolver.resolve_user(msg.sender_id)
         chat_label = ""
