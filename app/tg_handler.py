@@ -18,6 +18,7 @@ log = logging.getLogger(__name__)
 
 PENDING_REPLY_KEY = "pending_reply_chat_id"
 PENDING_REPLY_LABEL_KEY = "pending_reply_label"
+_MAX_UNAVAILABLE = "⚠️ Max клиент не подключён."
 
 _ALLOWED_CHAT_ID_KEY = "allowed_chat_id"
 
@@ -104,8 +105,8 @@ async def _on_text_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     max_client: MaxClient | None = context.bot_data.get("max_client")
-    if not max_client:
-        await update.message.reply_text("⚠️ Max клиент не подключён.", disable_notification=True)
+    if max_client is None or max_client.ready_session is None:
+        await update.message.reply_text(_MAX_UNAVAILABLE, disable_notification=True)
         return
 
     text, elements = _with_sender_prefix(update.message, update.message.text)
@@ -129,8 +130,9 @@ async def _on_media_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     max_client: MaxClient | None = context.bot_data.get("max_client")
-    if not max_client:
-        await update.message.reply_text("⚠️ Max клиент не подключён.", disable_notification=True)
+    session = max_client.ready_session if max_client is not None else None
+    if session is None:
+        await update.message.reply_text(_MAX_UNAVAILABLE, disable_notification=True)
         return
 
     media = _extract_media(update.message)
@@ -144,8 +146,14 @@ async def _on_media_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         # download_as_bytearray keeps the file's URL (which embeds the bot token) out of Max.
         tg_file = await obj.get_file()
         data = bytes(await tg_file.download_as_bytearray())
+        if max_client.ready_session is not session:
+            await update.message.reply_text(_MAX_UNAVAILABLE, disable_notification=True)
+            return
 
         attach = await max_client.upload_file(data, filename)
+        if max_client.ready_session is not session:
+            await update.message.reply_text(_MAX_UNAVAILABLE, disable_notification=True)
+            return
         if not attach:
             await update.message.reply_text("⚠️ Не удалось загрузить файл в Max.", disable_notification=True)
             return

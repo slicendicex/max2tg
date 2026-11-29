@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import html
 import logging
 import os
 import threading
@@ -11,7 +12,7 @@ from telegram.error import BadRequest, NetworkError
 
 from app.config import load_settings
 from app.max_auth import AUTH_REQUIRED_EXIT_CODE, is_rejected, remember_rejected
-from app.max_client import MaxAuthorizationError
+from app.max_client import MaxAuthorizationError, MaxLoginError, MaxTokenRejectedError
 from app.max_listener import create_max_client
 from app.process_lock import acquire
 from app.tg_handler import build_tg_app
@@ -163,19 +164,25 @@ async def main() -> int:
     auth_required = False
     try:
         await client.run()
-    except MaxAuthorizationError as error:
+    except MaxLoginError as error:
         auth_required = True
-        log.error("%s. Update MAX_TOKEN and restart.", error)
-        try:
-            remember_rejected(settings.max_token)
-        except OSError:
-            log.error("Could not save the MAX authorization state.")
+        log.error("MAX login stopped: %s", error)
+        if isinstance(error, MaxTokenRejectedError):
+            try:
+                remember_rejected(settings.max_token)
+            except OSError:
+                log.error("Could not save the MAX authorization state.")
+            notice = (
+                "⚠️ <b>MAX:</b> сервер отклонил токен. "
+                "Повторно войдите в MAX, обновите MAX_TOKEN и перезапустите max2tg."
+            )
+        elif isinstance(error, MaxAuthorizationError):
+            notice = "⚠️ <b>MAX:</b> сессия завершена. Проверьте вход в MAX перед перезапуском max2tg."
+        else:
+            notice = f"⚠️ <b>MAX:</b> вход остановлен. {html.escape(str(error))}"
         try:
             async with asyncio.timeout(30):
-                await sender.send(
-                    "⚠️ <b>MAX:</b> сессия завершена или токен отклонён. "
-                    "Повторно войдите в MAX, обновите MAX_TOKEN и перезапустите max2tg."
-                )
+                await sender.send(notice)
         except Exception:
             log.warning("Could not send the MAX authorization notification.")
     finally:
