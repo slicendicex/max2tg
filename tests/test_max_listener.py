@@ -1,8 +1,16 @@
 """Tests for app/max_listener.py — pure helper functions."""
 
-import pytest
+import asyncio
+import struct
 from unittest.mock import AsyncMock, MagicMock
 
+import lz4.block
+import msgpack
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+from app.max_client import OpCode, encode_frame
 from app.max_listener import _human_size, _guess_media_kind, _send_attach, create_max_client
 
 
@@ -239,7 +247,7 @@ class TestSendAttachVideo:
     async def test_video_downloaded_and_sent_successfully(self):
         client = self._make_client({"MP4_720": "https://ok.ru/video720.mp4"})
         sender = self._make_sender(send_video_ok=True)
-        attach = {"_type": "VIDEO", "videoId": "vid1", "token": "tok"}
+        attach = {"_type": "VIDEO", "videoId": "31", "token": "tok"}
 
         result = await _send_attach(attach, client=client, sender=sender, header_text="hdr", chat_id=1, message_id=2)
 
@@ -252,7 +260,7 @@ class TestSendAttachVideo:
     async def test_download_uses_omit_origin(self):
         client = self._make_client({"MP4_720": "https://ok.ru/video720.mp4"})
         sender = self._make_sender()
-        attach = {"_type": "VIDEO", "videoId": "vid1"}
+        attach = {"_type": "VIDEO", "videoId": "31"}
 
         await _send_attach(attach, client=client, sender=sender, header_text="hdr", chat_id=1, message_id=2)
 
@@ -266,7 +274,7 @@ class TestSendAttachVideo:
             "MP4_480": "https://ok.ru/480.mp4",
         })
         sender = self._make_sender()
-        attach = {"_type": "VIDEO", "videoId": "vid1"}
+        attach = {"_type": "VIDEO", "videoId": "31"}
 
         await _send_attach(attach, client=client, sender=sender, header_text="hdr", chat_id=1, message_id=2)
 
@@ -276,7 +284,7 @@ class TestSendAttachVideo:
     async def test_falls_back_to_thumbnail_when_telegram_upload_fails(self):
         client = self._make_client({"MP4_720": "https://ok.ru/video720.mp4"})
         sender = self._make_sender(send_video_ok=False)
-        attach = {"_type": "VIDEO", "videoId": "vid1", "thumbnail": "https://max.ru/thumb.jpg"}
+        attach = {"_type": "VIDEO", "videoId": "31", "thumbnail": "https://max.ru/thumb.jpg"}
 
         result = await _send_attach(attach, client=client, sender=sender, header_text="hdr", chat_id=1, message_id=2)
 
@@ -293,7 +301,7 @@ class TestSendAttachVideo:
 
         client.download_file = AsyncMock(side_effect=download_file)
         sender = self._make_sender()
-        attach = {"_type": "VIDEO", "videoId": "vid1", "thumbnail": "https://max.ru/thumb.jpg"}
+        attach = {"_type": "VIDEO", "videoId": "31", "thumbnail": "https://max.ru/thumb.jpg"}
 
         result = await _send_attach(attach, client=client, sender=sender, header_text="hdr", chat_id=1, message_id=2)
 
@@ -305,7 +313,7 @@ class TestSendAttachVideo:
     async def test_falls_back_to_thumbnail_when_no_url_in_response(self):
         client = self._make_client({})
         sender = self._make_sender()
-        attach = {"_type": "VIDEO", "videoId": "vid1", "thumbnail": "https://max.ru/thumb.jpg"}
+        attach = {"_type": "VIDEO", "videoId": "31", "thumbnail": "https://max.ru/thumb.jpg"}
 
         result = await _send_attach(attach, client=client, sender=sender, header_text="hdr", chat_id=1, message_id=2)
 
@@ -330,7 +338,7 @@ class TestSendAttachVideo:
         client = self._make_client({})
         client.download_file = AsyncMock(return_value=None)
         sender = self._make_sender()
-        attach = {"_type": "VIDEO", "videoId": "vid1"}
+        attach = {"_type": "VIDEO", "videoId": "31"}
 
         result = await _send_attach(attach, client=client, sender=sender, header_text="hdr", chat_id=1, message_id=2)
 
@@ -338,6 +346,122 @@ class TestSendAttachVideo:
         sender.send_video.assert_not_called()
         sender.send_photo.assert_not_called()
         sender.send.assert_awaited_once()
+
+
+@pytest.mark.parametrize("kind, id_key", [("VIDEO", "videoId"), ("FILE", "fileId")])
+@pytest.mark.parametrize("invalid_id", ["unknown", 0, True, 1.5, 1 << 63, -(1 << 63) - 1])
+async def test_invalid_attachment_id_uses_fallback_without_rpc(kind, id_key, invalid_id):
+    client = AsyncMock()
+    sender = AsyncMock()
+    assert await _send_attach({"_type": kind, id_key: invalid_id}, client, sender, "hdr", 1, "2")
+    client.cmd.assert_not_awaited()
+    sender.send.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "kind, id_key, media_opcode, video_token, reject_first",
+    [
+        ("VIDEO", "videoId", OpCode.GET_VIDEO_URL, "fixture-token", False),
+        ("FILE", "fileId", OpCode.GET_FILE_URL, None, False),
+        ("VIDEO", "videoId", OpCode.GET_VIDEO_URL, None, True),
+    ],
+)
+async def test_media_rpc_wire_types_and_connection(kind, id_key, media_opcode, video_token, reject_first, caplog):
+    chat_id = -(1 << 63)
+    media_id = (1 << 53) + 1
+    first_message_id = (1 << 63) - 2
+    media_url = "https://example.invalid/fixture-media"
+    requests = []
+    media_delivered = asyncio.Event()
+    close_connection = asyncio.Event()
+    disconnected = asyncio.Event()
+
+    async def websocket(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+
+        async def reply(opcode, seq, payload, cmd=1):
+            await ws.send_bytes(encode_frame(cmd, seq, opcode, payload))
+
+        async def dispatch(offset):
+            attach = {"_type": kind, id_key: media_id if kind == "VIDEO" else str(media_id)}
+            if video_token is not None:
+                attach["token"] = video_token
+            await reply(OpCode.DISPATCH, 100 + offset, {
+                "chatId": chat_id if kind == "VIDEO" else str(chat_id),
+                "message": {"id": first_message_id + offset, "sender": 2, "attaches": [attach]},
+            }, cmd=0)
+
+        async for frame in ws:
+            _, _, seq, opcode, compression = struct.unpack(">BBhhB", frame.data[:7])
+            body = frame.data[10:]
+            if compression:
+                body = lz4.block.decompress(body, uncompressed_size=len(body) * compression)
+            payload = msgpack.unpackb(body, raw=False)
+
+            if opcode == OpCode.HANDSHAKE:
+                await reply(opcode, seq, {})
+            elif opcode == OpCode.AUTH_SNAPSHOT:
+                await reply(opcode, seq, {"profile": {"contact": {"id": 1}}})
+                await dispatch(0)
+            elif opcode == OpCode.CONTACT_GET:
+                await reply(opcode, seq, {"contacts": []})
+            elif opcode == media_opcode:
+                requests.append(payload)
+                numeric_ids = all(type(payload[key]) is int for key in ("chatId", id_key, "messageId"))
+                if not numeric_ids or (reject_first and len(requests) == 1):
+                    await reply(opcode, seq, {"error": "proto.payload", "message": "Expected number at 41"}, cmd=3)
+                    if reject_first and len(requests) == 1:
+                        await dispatch(1)
+                else:
+                    url_key = "MP4_720" if kind == "VIDEO" else "url"
+                    await reply(opcode, seq, {url_key: media_url})
+                if len(requests) == (2 if reject_first else 1):
+                    await close_connection.wait()
+                    await ws.close(code=1008, message=b"fixture close")
+        return ws
+
+    async def deliver(*args, **kwargs):
+        media_delivered.set()
+        return True
+
+    async def on_disconnect():
+        disconnected.set()
+
+    sender = AsyncMock()
+    sender.send_video.side_effect = deliver
+    sender.send_document.side_effect = deliver
+    client = create_max_client("dummy-token", "fixture-device", sender)
+    client.download_file = AsyncMock(return_value=b"fixture data")
+    client.on_disconnect(on_disconnect)
+    client.RECONNECT_SEC = 60
+    app = web.Application()
+    app.router.add_get("/ws", websocket)
+
+    async with TestServer(app) as server:
+        client.WS_URL = str(server.make_url("/ws"))
+        task = asyncio.create_task(client.run())
+        try:
+            await asyncio.wait_for(media_delivered.wait(), timeout=2)
+            expected = {"chatId": chat_id, id_key: media_id, "messageId": first_message_id}
+            if video_token is not None:
+                expected["token"] = video_token
+            if reject_first:
+                assert requests == [expected, {**expected, "messageId": first_message_id + 1}]
+                assert "proto.payload" in caplog.text
+            else:
+                assert requests == [expected]
+            assert client.ready_session is not None
+            assert not disconnected.is_set()
+
+            close_connection.set()
+            await asyncio.wait_for(disconnected.wait(), timeout=2)
+            assert "MAX peer sent a WebSocket CLOSE frame (code=1008)" in caplog.text
+            assert client.ready_session is None
+        finally:
+            close_connection.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 # ---------------------------------------------------------------------------

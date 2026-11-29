@@ -33,10 +33,14 @@ class _FakeWebSocket:
         self.messages = messages
         self.index = 0
         self.closed = False
+        self.close_code = None
         self.sent = []
 
-    def __aiter__(self):
-        return self
+    async def receive(self):
+        try:
+            return await self.__anext__()
+        except StopAsyncIteration:
+            return SimpleNamespace(type=aiohttp.WSMsgType.CLOSED, data=None)
 
     async def __anext__(self):
         if self.index >= len(self.messages):

@@ -434,7 +434,8 @@ class MaxClient:
                 await asyncio.sleep(self.RECONNECT_SEC)
 
     async def _frames(self, ws):
-        async for msg in ws:
+        while True:
+            msg = await ws.receive()
             if msg.type == aiohttp.WSMsgType.BINARY:
                 try:
                     data = decode_frame(msg.data)
@@ -443,8 +444,12 @@ class MaxClient:
                 yield data
             elif msg.type == aiohttp.WSMsgType.TEXT:
                 log.warning("Ignoring legacy text WebSocket frame")
-            elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                log.warning("WebSocket closed/error: %s", msg.type)
+            elif msg.type == aiohttp.WSMsgType.CLOSE:
+                log.warning("MAX peer sent a WebSocket CLOSE frame (code=%s)", msg.data)
+                return
+            elif msg.type in (aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                error = type(msg.data).__name__ if msg.type == aiohttp.WSMsgType.ERROR else None
+                log.warning("MAX WebSocket receive ended (%s, code=%s, error=%s)", msg.type.name, ws.close_code, error)
                 return
 
     async def _authorize(self, frames) -> dict:
