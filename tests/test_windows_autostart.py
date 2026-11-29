@@ -210,8 +210,9 @@ def test_stop_or_eof_ends_worker_without_starting_bot(tmp_path):
         assert result.stderr == ""
 
 
-def test_auth_exit_stops_worker_before_route_change_or_restart(monkeypatch):
-    worker = supervisor.Supervisor("dummy", "https://example.test")
+def test_auth_exit_stops_worker_without_a_rejection_marker(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOG_DIR", str(tmp_path))
+    worker = supervisor.Supervisor("dummy", "https://example.test", "dummy-not-rejected")
     worker.bot = Mock()
     worker.bot.poll.return_value = AUTH_REQUIRED_EXIT_CODE
     route = Mock()

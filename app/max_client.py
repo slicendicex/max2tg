@@ -7,6 +7,7 @@ import random
 import re
 import struct
 import time
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any
@@ -255,14 +256,23 @@ class MaxMessage:
     update_time: Any = None
 
 
-class MaxAuthorizationError(Exception):
+class MaxLoginError(Exception):
+    """Login stopped and requires operator attention."""
+
+
+class MaxAuthorizationError(MaxLoginError):
     """The server ended the MAX session or rejected its login token."""
+
+
+class MaxTokenRejectedError(MaxAuthorizationError):
+    """A LOGIN error code explicitly rejected the configured token."""
 
 
 class MaxClient:
     WS_URL = "wss://api.oneme.ru/websocket"
     HEARTBEAT_SEC = 30
     RECONNECT_SEC = 5
+    LOGIN_TIMEOUT_SEC = 15
     # An uploaded file is not attachable until the server reports it processed
     # (NOTIF_ATTACH). Sending earlier fails with "attachment.not.ready".
     ATTACH_READY_TIMEOUT_SEC = 60
@@ -282,7 +292,7 @@ class MaxClient:
         self._heartbeat_task: asyncio.Task | None = None
         self._session: aiohttp.ClientSession | None = None
         self._dispatch_counter = 0
-        self._pending: dict[int, asyncio.Future] = {}
+        self._pending: dict[tuple[int, int], asyncio.Future[dict]] = {}
         # fileId (as str) → future resolved when NOTIF_ATTACH says it is processed
         self._attach_waiters: dict[str, asyncio.Future] = {}
         # Sent in the hello packet; the web client generates one per page load.
@@ -311,41 +321,67 @@ class MaxClient:
 
     # ── transport ──────────────────────────────────────────────────
 
-    async def _send(self, opcode: int, payload: dict) -> int:
-        if not self._ws or self._ws.closed:
-            return -1
+    @property
+    def ready_session(self) -> object | None:
+        """Identity of the authorized connection, while it can accept work."""
+        if self._my_id is not None and self._ws is not None and not self._ws.closed:
+            return self._ws
+        return None
+
+    def _next_seq(self) -> int:
         seq = self._seq
         self._seq = -32768 if seq == 32767 else seq + 1
+        return seq
+
+    async def _send_frame(self, ws, opcode: int, payload: dict, seq: int) -> None:
         frame = encode_frame(cmd=0, seq=seq, opcode=opcode, payload=payload)
         payload_preview = json.dumps(payload, ensure_ascii=False, default=_json_default)
-        log.debug(">>> SEND op=%d seq=%d | %s", opcode, seq, self._mask_sensitive(payload_preview[:800]))
-        await self._ws.send_bytes(frame)
+        log.debug(">>> SEND op=%d seq=%d | %s", opcode, seq, self._mask_sensitive(payload_preview)[:800])
+        await ws.send_bytes(frame)
+
+    async def _send(self, opcode: int, payload: dict) -> int:
+        ws = self._ws
+        if ws is None or ws.closed:
+            raise ConnectionError("MAX WebSocket is closed")
+        seq = self._next_seq()
+        await self._send_frame(ws, opcode, payload, seq)
         return seq
 
     async def cmd(self, opcode: int, payload: dict, timeout: float = 10) -> dict:
         """Send a request and wait for the response (cmd=1 with same seq)."""
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[dict] = loop.create_future()
-        seq = await self._send(opcode, payload)
-        self._pending[seq] = fut
+        ws = self._ws
+        if ws is None or self.ready_session is None:
+            return {}
+        seq = self._next_seq()
+        key = (opcode, seq)
+        if key in self._pending:
+            log.warning("MAX request sequence is still in use: op=%d seq=%d", opcode, seq)
+            return {}
+        fut = asyncio.get_running_loop().create_future()
+        self._pending[key] = fut
         try:
-            return await asyncio.wait_for(fut, timeout=timeout)
+            async with asyncio.timeout(timeout):
+                await self._send_frame(ws, opcode, payload, seq)
+                result = await fut
+            return result if self.ready_session is ws else {}
         except asyncio.TimeoutError:
             log.warning("cmd timeout: op=%d seq=%d", opcode, seq)
             return {}
         finally:
-            self._pending.pop(seq, None)
+            if self._pending.get(key) is fut:
+                del self._pending[key]
 
-    async def _heartbeat_loop(self):
-        while True:
+    async def _heartbeat_loop(self, ws):
+        while self.ready_session is ws:
             await asyncio.sleep(self.HEARTBEAT_SEC)
             try:
-                if self._ws and not self._ws.closed:
+                if self.ready_session is ws:
                     await self._send(OpCode.HEARTBEAT_PING, {"interactive": False})
                 else:
                     break
             except Exception:
-                log.exception("Heartbeat error, stopping heartbeat loop")
+                log.exception("Heartbeat error, closing MAX WebSocket")
+                await ws.close()
                 break
 
     def _make_connector(self) -> ProxyConnector | None:
@@ -370,56 +406,20 @@ class MaxClient:
                     ) as ws:
                         self._ws = ws
                         self._seq = 0
-                        self._pending.clear()
+                        try:
+                            async with aclosing(self._frames(ws)) as frames:
+                                snapshot = await self._authorize(frames)
+                                self._accept_snapshot(snapshot)
+                                self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(ws))
+                                async for data in frames:
+                                    await self._handle(data)
+                        finally:
+                            await self._end_connection()
 
-                        log.info("Connected. Sending handshake...")
-                        await self._send(OpCode.HANDSHAKE, self._hello_payload())
-
-                        self._heartbeat_task = asyncio.create_task(
-                            self._heartbeat_loop()
-                        )
-
-                        async for msg in ws:
-                            if msg.type == aiohttp.WSMsgType.BINARY:
-                                try:
-                                    data = decode_frame(msg.data)
-                                except Exception:
-                                    # Broad on purpose: no decoding failure,
-                                    # present or future, may tear down the
-                                    # connection. decode_frame logs the details.
-                                    continue
-                                await self._handle(data)
-                            elif msg.type == aiohttp.WSMsgType.TEXT:
-                                log.warning("Ignoring legacy text WebSocket frame")
-                            elif msg.type in (
-                                aiohttp.WSMsgType.CLOSED,
-                                aiohttp.WSMsgType.ERROR,
-                            ):
-                                log.warning("WebSocket closed/error: %s", msg.type)
-                                break
-
-                except MaxAuthorizationError:
-                    tasks = tuple(self._callback_tasks)
-                    for task in tasks:
-                        task.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                except MaxLoginError:
                     raise
                 except Exception:
                     log.exception("Connection error", extra={"diagnostic_event": "max-connection-failed"})
-
-                finally:
-                    if self._heartbeat_task:
-                        self._heartbeat_task.cancel()
-                    for fut in self._pending.values():
-                        if not fut.done():
-                            fut.cancel()
-                    self._pending.clear()
-                    # Nobody will deliver NOTIF_ATTACH on a dead socket — release
-                    # uploads instead of leaving them to time out.
-                    for fut in self._attach_waiters.values():
-                        if not fut.done():
-                            fut.cancel()
-                    self._attach_waiters.clear()
 
                 if self._on_disconnect_cb:
                     try:
@@ -432,6 +432,99 @@ class MaxClient:
                     extra={"diagnostic_event": "max-reconnecting"},
                 )
                 await asyncio.sleep(self.RECONNECT_SEC)
+
+    async def _frames(self, ws):
+        async for msg in ws:
+            if msg.type == aiohttp.WSMsgType.BINARY:
+                try:
+                    data = decode_frame(msg.data)
+                except Exception:
+                    continue
+                yield data
+            elif msg.type == aiohttp.WSMsgType.TEXT:
+                log.warning("Ignoring legacy text WebSocket frame")
+            elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                log.warning("WebSocket closed/error: %s", msg.type)
+                return
+
+    async def _authorize(self, frames) -> dict:
+        log.info("Connected. Sending handshake...")
+        await self._login_request(frames, OpCode.HANDSHAKE, self._hello_payload())
+        log.info("Handshake OK → sending auth token...")
+        return await self._login_request(frames, OpCode.AUTH_SNAPSHOT, {
+            "chatsCount": 10,
+            "interactive": True,
+            "token": self.token,
+        })
+
+    async def _login_request(self, frames, opcode: OpCode, payload: dict) -> dict:
+        stage = "SESSION_INIT" if opcode == OpCode.HANDSHAKE else "LOGIN"
+        deadline = asyncio.timeout(self.LOGIN_TIMEOUT_SEC)
+        try:
+            async with deadline:
+                seq = await self._send(opcode, payload)
+                async for data in frames:
+                    self._check_logout(data["opcode"])
+                    if data["opcode"] == OpCode.HEARTBEAT_PING:
+                        await self._handle(data)
+                    if data["opcode"] != opcode or data["seq"] != seq:
+                        continue
+                    if data["cmd"] == 1:
+                        return data["payload"]
+                    if data["cmd"] == 3:
+                        raise self._login_error(stage, data["payload"])
+        except TimeoutError as error:
+            if not deadline.expired():
+                raise
+            raise MaxLoginError(f"MAX {stage}: timeout waiting for a response") from error
+        raise ConnectionError(f"MAX WebSocket closed during {stage}")
+
+    def _login_error(self, stage: str, payload: dict) -> MaxLoginError:
+        codes = [payload.get(key) for key in ("error", "code", "errorCode")]
+        if stage == "LOGIN":
+            token_errors = {"login.token", "fail_login_token", "auth.token.invalid"}
+            for value in codes:
+                if isinstance(value, str) and value.casefold() in token_errors:
+                    return MaxTokenRejectedError(f"MAX {stage}: {value.casefold()}")
+            for value in codes:
+                if isinstance(value, str) and value.casefold() in {"login.blocked", "login.flood"}:
+                    return MaxLoginError(f"MAX {stage}: {value.casefold()}")
+        for value in codes:
+            if isinstance(value, str) and re.fullmatch(r"[\w.-]{1,64}", value, re.ASCII) and self.token not in value:
+                return MaxLoginError(f"MAX {stage}: {value}")
+        return MaxLoginError(f"MAX {stage}: server rejected the request")
+
+    def _accept_snapshot(self, payload: dict) -> None:
+        profile = payload.get("profile")
+        contact = profile.get("contact") if isinstance(profile, dict) else None
+        my_id = contact.get("id") if isinstance(contact, dict) else None
+        if type(my_id) not in (int, str) or not my_id:
+            raise MaxLoginError("MAX LOGIN: response is missing the account ID")
+        self._my_id = my_id
+        log.info("Authorized! my_id=%s", my_id, extra={"diagnostic_event": "max-authorized"})
+        if self.debug:
+            self._dump_json("snapshot.json", payload)
+        if self._on_ready_cb:
+            self._start_callback(self._on_ready_cb(payload))
+
+    async def _end_connection(self) -> None:
+        self._ws = None
+        self._my_id = None
+        tasks = list(self._callback_tasks)
+        if self._heartbeat_task is not None:
+            tasks.append(self._heartbeat_task)
+            self._heartbeat_task = None
+        for task in tasks:
+            task.cancel()
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_result({})
+        self._pending.clear()
+        for fut in self._attach_waiters.values():
+            if not fut.done():
+                fut.set_result(False)
+        self._attach_waiters.clear()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def _hello_payload(self) -> dict:
         """First packet (opcode 6), laid out like the web client's own."""
@@ -455,97 +548,48 @@ class MaxClient:
 
     # ── event dispatcher ───────────────────────────────────────────
 
+    @staticmethod
+    def _check_logout(opcode: int) -> None:
+        if opcode == OpCode.LOGOUT:
+            raise MaxAuthorizationError("MAX ended the session")
+
     async def _handle(self, data: dict):
         op = data.get("opcode")
         cmd = data.get("cmd")
         seq = data.get("seq")
         payload = data.get("payload", {})
 
-        if op == OpCode.LOGOUT:
-            raise MaxAuthorizationError("MAX ended the session")
-        if op == OpCode.AUTH_SNAPSHOT and cmd == 3 and isinstance(payload, dict):
-            for field in ("error", "code", "errorCode", "message"):
-                value = payload.get(field)
-                if isinstance(value, str) and value.casefold() in {"fail_login_token", "auth.token.invalid"}:
-                    raise MaxAuthorizationError("MAX rejected the login token")
+        self._check_logout(op)
 
-        # cmd=1 is a response to our request — resolve the pending future
-        if cmd == 1 and seq in self._pending:
-            fut = self._pending.pop(seq)
-            if not fut.done():
-                fut.set_result(payload)
-            if op not in (OpCode.HANDSHAKE, OpCode.AUTH_SNAPSHOT, OpCode.GET_MESSAGES):
-                log.debug("<<< RESP  op=%-4s seq=%s", op, seq)
+        if cmd in (1, 3):
+            fut = self._pending.get((op, seq))
+            if fut is not None and not fut.done():
+                fut.set_result(payload if cmd == 1 else {})
+            if cmd == 3:
+                preview = json.dumps(payload, ensure_ascii=False, default=_json_default)
+                log.warning("<<< ERROR op=%-4s seq=%s | %s", op, seq, self._mask_sensitive(preview)[:500])
+                return
+            if op == OpCode.HEARTBEAT_PING:
+                log.debug("<<< HEARTBEAT RESPONSE seq=%s", seq)
+                return
+            if fut is not None:
+                if op != OpCode.GET_MESSAGES:
+                    log.debug("<<< RESP  op=%-4s seq=%s", op, seq)
+                return
 
-        # cmd=3 is an error response
-        elif cmd == 3 and seq in self._pending:
-            fut = self._pending.pop(seq)
-            if not fut.done():
-                fut.set_result({})
-            log.warning("<<< ERROR op=%-4s seq=%s | %s", op, seq, self._mask_sensitive(str(payload)))
-
-        # server-initiated events — not a reply to one of our requests
-        else:
-            payload_preview = json.dumps(payload, ensure_ascii=False, default=_json_default)
-            if len(payload_preview) > 3000:
-                payload_preview = payload_preview[:3000] + "…"
-
-            if op == OpCode.HANDSHAKE and cmd == 1:
-                log.info("Handshake OK → sending auth token...")
-                await self._send(
-                    OpCode.AUTH_SNAPSHOT,
-                    {
-                        "chatsCount": 10,
-                        "interactive": True,
-                        "token": self.token,
-                    },
-                )
-
-            elif op == OpCode.AUTH_SNAPSHOT and cmd == 1:
-                self._my_id = payload.get("profile", {}).get("contact", {}).get("id")
-                log.info("Authorized! my_id=%s", self._my_id, extra={"diagnostic_event": "max-authorized"})
-                if self.debug:
-                    self._dump_json("snapshot.json", payload)
-
-                if self._on_ready_cb:
-                    self._start_callback(self._on_ready_cb(payload))
-
-            elif op == OpCode.DISPATCH:
-                self._dispatch_counter += 1
-                if self.debug and self._dispatch_counter <= 20:
-                    self._dump_json(
-                        f"dispatch_{self._dispatch_counter:04d}.json", payload
-                    )
-                self.process_message(payload)
-
-            elif op in (OpCode.HEARTBEAT_PING,):
-                if cmd == 0:
-                    log.debug("<<< HEARTBEAT PING — sending ACK")
-                    await self._send(
-                        OpCode.HEARTBEAT_PING,
-                        {"interactive": True},
-                    )
-                elif cmd == 1:
-                    log.debug("<<< HEARTBEAT RESPONSE seq=%s", seq)
-                else:
-                    log.warning(
-                        "Unexpected heartbeat cmd=%s seq=%s",
-                        cmd,
-                        seq,
-                    )
-
-            elif op == OpCode.NOTIF_ATTACH:
-                self._resolve_attach_waiter(payload.get("fileId"))
-
-            elif cmd == 3:
-                # An error reply to a request sent without a pending future
-                # (hello, auth). Dropped silently, it leaves a connection that
-                # heartbeats fine but never authorizes — most often a
-                # token/device mismatch.
-                log.warning("<<< ERROR op=%-4s seq=%s | %s", op, seq, self._mask_sensitive(payload_preview[:500]))
-
-            elif cmd != 1:
-                log.info("<<< EVENT op=%-4s cmd=%-3s | %s", op, cmd, self._mask_sensitive(payload_preview[:500]))
+        if op == OpCode.DISPATCH:
+            self._dispatch_counter += 1
+            if self.debug and self._dispatch_counter <= 20:
+                self._dump_json(f"dispatch_{self._dispatch_counter:04d}.json", payload)
+            self.process_message(payload)
+        elif op == OpCode.HEARTBEAT_PING and cmd == 0:
+            log.debug("<<< HEARTBEAT PING — sending ACK")
+            await self._send(OpCode.HEARTBEAT_PING, {"interactive": True})
+        elif op == OpCode.NOTIF_ATTACH:
+            self._resolve_attach_waiter(payload.get("fileId"))
+        elif cmd != 1:
+            preview = json.dumps(payload, ensure_ascii=False, default=_json_default)
+            log.info("<<< EVENT op=%-4s cmd=%-3s | %s", op, cmd, self._mask_sensitive(preview)[:500])
 
     def _resolve_attach_waiter(self, file_id) -> None:
         """Mark an uploaded file as processed, releasing whoever waits to attach it."""
@@ -612,6 +656,7 @@ class MaxClient:
         processed (NOTIF_ATTACH) — attaching it any earlier is rejected with
         "attachment.not.ready". Returns None if any step fails.
         """
+        ws = self._ws
         ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
         resp = await self.cmd(
             OpCode.FILE_UPLOAD,
@@ -634,12 +679,14 @@ class MaxClient:
         # before the POST call even returns.
         loop = asyncio.get_running_loop()
         ready: asyncio.Future[bool] = loop.create_future()
-        self._attach_waiters[str(file_id)] = ready
+        file_key = str(file_id)
+        self._attach_waiters[file_key] = ready
         try:
             if not await self._post_file(url, data, filename):
                 return None
             try:
-                await asyncio.wait_for(ready, timeout=self.ATTACH_READY_TIMEOUT_SEC)
+                if not await asyncio.wait_for(ready, timeout=self.ATTACH_READY_TIMEOUT_SEC):
+                    return None
             except asyncio.TimeoutError:
                 # Best effort: try attaching anyway, the server will say if it is early.
                 log.warning("No NOTIF_ATTACH for %s (fileId=%s) in %ds — attaching anyway",
@@ -648,7 +695,11 @@ class MaxClient:
                 log.warning("Wait for attachment %s cancelled (connection lost?)", file_id)
                 return None
         finally:
-            self._attach_waiters.pop(str(file_id), None)
+            if self._attach_waiters.get(file_key) is ready:
+                del self._attach_waiters[file_key]
+
+        if self._ws is not ws:
+            return None
 
         return {
             "_type": "FILE",

@@ -15,6 +15,8 @@ from unittest.mock import AsyncMock, Mock, patch
 from app.max_client import (
     APP_VERSION,
     MaxAuthorizationError,
+    MaxLoginError,
+    MaxTokenRejectedError,
     MaxClient,
     MaxMessage,
     OpCode,
@@ -47,6 +49,7 @@ class _FakeWebSocket:
         return self
 
     async def __aexit__(self, exc_type, exc_value, traceback):
+        self.closed = True
         return False
 
     async def send_bytes(self, frame):
@@ -272,7 +275,7 @@ class TestBinaryPayloadLogging:
             received.append(snapshot)
 
         payload = {"profile": {"contact": {"id": 9}}, "binary": b"\x00\xff"}
-        await client._handle({"opcode": OpCode.AUTH_SNAPSHOT, "cmd": 1, "seq": 0, "payload": payload})
+        client._accept_snapshot(payload)
         await asyncio.sleep(0)
 
         assert received == [payload]
@@ -328,6 +331,7 @@ class TestHelloPayload:
         (OpCode.AUTH_SNAPSHOT, 3, {"error": "FAIL_LOGIN_TOKEN"}),
         (OpCode.AUTH_SNAPSHOT, 3, {"error": "auth.token.invalid"}),
         (OpCode.AUTH_SNAPSHOT, 3, {"code": "FAIL_LOGIN_TOKEN"}),
+        (OpCode.AUTH_SNAPSHOT, 3, {"error": "login.token"}),
     ],
 )
 async def test_terminal_auth_event_closes_connection_without_reconnect(opcode, cmd, payload):
@@ -339,7 +343,8 @@ async def test_terminal_auth_event_closes_connection_without_reconnect(opcode, c
         ),
         SimpleNamespace(
             type=aiohttp.WSMsgType.BINARY,
-            data=encode_frame(cmd=1, seq=1, opcode=OpCode.AUTH_SNAPSHOT, payload={}),
+            data=encode_frame(cmd=1, seq=1, opcode=OpCode.AUTH_SNAPSHOT,
+                              payload={"profile": {"contact": {"id": 9}}}),
         ),
         SimpleNamespace(
             type=aiohttp.WSMsgType.BINARY,
@@ -354,10 +359,12 @@ async def test_terminal_auth_event_closes_connection_without_reconnect(opcode, c
     ready = client.on_ready(AsyncMock())
 
     with patch("app.max_client.aiohttp.ClientSession", return_value=session):
-        with pytest.raises(MaxAuthorizationError):
+        with pytest.raises(MaxAuthorizationError) as failure:
             await asyncio.wait_for(client.run(), timeout=1)
 
+    assert isinstance(failure.value, MaxTokenRejectedError) is (opcode == OpCode.AUTH_SNAPSHOT)
     assert session.ws_connect_calls == 1
+    assert ws.closed and client.ready_session is None
     assert [decode_frame(frame)["opcode"] for frame in ws.sent] == [
         OpCode.HANDSHAKE, OpCode.AUTH_SNAPSHOT,
     ]
@@ -366,12 +373,158 @@ async def test_terminal_auth_event_closes_connection_without_reconnect(opcode, c
     assert not client._callback_tasks
 
 
+def _reply(opcode, seq, payload=None, cmd=1):
+    return SimpleNamespace(type=aiohttp.WSMsgType.BINARY,
+                           data=encode_frame(cmd, seq, opcode, payload or {}))
+
+
+@pytest.mark.parametrize("code", ["login.blocked", "login.flood", "session.state", "proto.state", "other.error"])
+async def test_login_error_stops_without_rejecting_the_token(code):
+    client = _make_client()
+    ws = _FakeWebSocket([_reply(OpCode.HANDSHAKE, 0), _reply(OpCode.AUTH_SNAPSHOT, 1, {"error": code}, cmd=3)])
+    session = _FakeClientSession(ws)
+    with patch("app.max_client.aiohttp.ClientSession", return_value=session):
+        with pytest.raises(MaxLoginError, match=code) as failure:
+            await client.run()
+    assert not isinstance(failure.value, MaxAuthorizationError)
+    assert session.ws_connect_calls == 1
+    assert ws.closed and client.ready_session is None
+
+
+async def test_token_error_in_message_alone_does_not_confirm_rejection():
+    client = _make_client()
+    ws = _FakeWebSocket([
+        _reply(OpCode.HANDSHAKE, 0),
+        _reply(OpCode.AUTH_SNAPSHOT, 1, {"message": "FAIL_LOGIN_TOKEN"}, cmd=3),
+    ])
+    with patch("app.max_client.aiohttp.ClientSession", return_value=_FakeClientSession(ws)):
+        with pytest.raises(MaxLoginError) as failure:
+            await client.run()
+    assert not isinstance(failure.value, MaxTokenRejectedError)
+    assert ws.closed
+
+
+async def test_handshake_error_stops_before_sending_login():
+    client = _make_client()
+    ws = _FakeWebSocket([_reply(OpCode.HANDSHAKE, 0, {"error": "proto.state"}, cmd=3)])
+    with patch("app.max_client.aiohttp.ClientSession", return_value=_FakeClientSession(ws)):
+        with pytest.raises(MaxLoginError, match="SESSION_INIT.*proto.state"):
+            await client.run()
+    assert [decode_frame(frame)["opcode"] for frame in ws.sent] == [OpCode.HANDSHAKE]
+    assert ws.closed
+
+
+async def test_empty_login_snapshot_does_not_make_client_ready():
+    client = _make_client()
+    ready = client.on_ready(AsyncMock())
+    ws = _FakeWebSocket([_reply(OpCode.HANDSHAKE, 0), _reply(OpCode.AUTH_SNAPSHOT, 1)])
+    with patch("app.max_client.aiohttp.ClientSession", return_value=_FakeClientSession(ws)):
+        with pytest.raises(MaxLoginError, match="missing the account ID"):
+            await client.run()
+    ready.assert_not_called()
+    assert ws.closed and client.ready_session is None
+
+
+async def test_login_timeout_ignores_unmatched_and_duplicate_responses():
+    class WaitingSocket(_FakeWebSocket):
+        async def __anext__(self):
+            if self.index == len(self.messages):
+                await asyncio.Future()
+            return await super().__anext__()
+
+    client = _make_client()
+    client.LOGIN_TIMEOUT_SEC = 0.02
+    ws = WaitingSocket([
+        _reply(OpCode.HANDSHAKE, 0),
+        _reply(OpCode.HANDSHAKE, 0),
+        _reply(OpCode.AUTH_SNAPSHOT, 9, {"error": "login.token"}, cmd=3),
+    ])
+    session = _FakeClientSession(ws)
+    with patch("app.max_client.aiohttp.ClientSession", return_value=session):
+        with pytest.raises(MaxLoginError, match="LOGIN: timeout"):
+            await asyncio.wait_for(client.run(), timeout=1)
+    assert [decode_frame(frame)["opcode"] for frame in ws.sent] == [OpCode.HANDSHAKE, OpCode.AUTH_SNAPSHOT]
+    assert session.ws_connect_calls == 1
+    assert ws.closed and client.ready_session is None
+
+
+async def test_disconnect_releases_old_work_and_authorizes_again():
+    client = _make_client()
+    client.RECONNECT_SEC = 0
+    old_callback_started = asyncio.Event()
+    old_callback_finished = asyncio.Event()
+    pending_started = asyncio.Event()
+
+    class DisconnectingSocket(_FakeWebSocket):
+        async def __anext__(self):
+            if self.index == len(self.messages):
+                await old_callback_started.wait()
+                await pending_started.wait()
+            return await super().__anext__()
+
+        async def send_bytes(self, frame):
+            await super().send_bytes(frame)
+            if decode_frame(frame)["opcode"] == OpCode.CONTACT_GET:
+                pending_started.set()
+
+    snapshot = {"profile": {"contact": {"id": 9}}}
+    login = [_reply(OpCode.HANDSHAKE, 0), _reply(OpCode.AUTH_SNAPSHOT, 1, snapshot)]
+    first_ws = DisconnectingSocket(login)
+    second_ws = _FakeWebSocket([*login, _reply(OpCode.LOGOUT, 0, cmd=0)])
+    session = _FakeClientSession(first_ws)
+    rpc = None
+
+    @client.on_ready
+    async def ready(payload):
+        try:
+            assert client.ready_session is first_ws
+            old_callback_started.set()
+            await asyncio.Future()
+        finally:
+            old_callback_finished.set()
+
+    @client.on_disconnect
+    async def disconnected():
+        assert client.ready_session is None
+        assert old_callback_finished.is_set()
+        assert await rpc == {}
+        session.ws = second_ws
+
+    async def pending_rpc():
+        await old_callback_started.wait()
+        return await client.cmd(OpCode.CONTACT_GET, {})
+
+    rpc = asyncio.create_task(pending_rpc())
+    with patch("app.max_client.aiohttp.ClientSession", return_value=session):
+        with pytest.raises(MaxAuthorizationError):
+            await asyncio.wait_for(client.run(), timeout=1)
+    assert session.ws_connect_calls == 2
+    assert [decode_frame(frame)["opcode"] for frame in second_ws.sent] == [OpCode.HANDSHAKE, OpCode.AUTH_SNAPSHOT]
+    assert not client._pending and client.ready_session is None
+
+
 async def test_auth_error_for_another_opcode_is_not_terminal():
     client = _make_client()
     await client._handle({
         "opcode": OpCode.SEND_MESSAGE, "cmd": 3, "seq": 7,
         "payload": {"error": "FAIL_LOGIN_TOKEN"},
     })
+
+
+async def test_rpc_registers_before_sending_and_matches_opcode():
+    client = _make_client()
+    ws = _FakeWebSocket([])
+    client._ws = ws
+    client._my_id = 9
+
+    async def send(frame):
+        seq = decode_frame(frame)["seq"]
+        await client._handle({"opcode": OpCode.CHAT_GET, "cmd": 1, "seq": seq, "payload": {"wrong": True}})
+        await client._handle({"opcode": OpCode.CONTACT_GET, "cmd": 1, "seq": seq, "payload": {"ok": True}})
+
+    ws.send_bytes = send
+    assert await client.cmd(OpCode.CONTACT_GET, {}, timeout=0.1) == {"ok": True}
+    assert not client._pending
 
 
 class TestUnclaimedErrorResponse:

@@ -10,7 +10,7 @@ from app import main as entrypoint
 from app.config import Settings
 from app.main import _log_polling_error
 from app.max_auth import AUTH_REQUIRED_EXIT_CODE, is_rejected
-from app.max_client import MaxAuthorizationError
+from app.max_client import MaxAuthorizationError, MaxLoginError, MaxTokenRejectedError
 
 
 def _records(caplog, level):
@@ -68,8 +68,16 @@ class TestLogPollingError:
 
 
 @pytest.mark.parametrize("notification_fails", [False, True])
-async def test_auth_rejection_notifies_once_and_blocks_same_token(
-    monkeypatch, tmp_path, notification_fails,
+@pytest.mark.parametrize(
+    ("error", "token_rejected", "notice_text"),
+    [
+        (MaxTokenRejectedError("MAX LOGIN: login.token"), True, "Повторно войдите"),
+        (MaxAuthorizationError("MAX ended the session"), False, "сессия завершена"),
+        (MaxLoginError("MAX LOGIN: login.flood"), False, "login.flood"),
+    ],
+)
+async def test_login_failure_notifies_and_persists_only_a_rejected_token(
+    monkeypatch, tmp_path, notification_fails, error, token_rejected, notice_text,
 ):
     monkeypatch.setenv("LOG_DIR", str(tmp_path))
     monkeypatch.setenv("MAX2TG_PRIVATE_LOGS", "1")
@@ -81,7 +89,7 @@ async def test_auth_rejection_notifies_once_and_blocks_same_token(
     sender_factory = Mock(return_value=sender)
     monkeypatch.setattr(entrypoint, "TelegramSender", sender_factory)
     max_client = AsyncMock()
-    max_client.run.side_effect = MaxAuthorizationError("MAX ended the session")
+    max_client.run.side_effect = error
     client_factory = Mock(return_value=max_client)
     monkeypatch.setattr(entrypoint, "create_max_client", client_factory)
     settings = Settings(
@@ -91,20 +99,23 @@ async def test_auth_rejection_notifies_once_and_blocks_same_token(
     monkeypatch.setattr(entrypoint, "load_settings", lambda: settings)
 
     assert await entrypoint.main() == AUTH_REQUIRED_EXIT_CODE
-    assert is_rejected(settings.max_token)
+    assert is_rejected(settings.max_token) is token_rejected
     assert not is_rejected("fresh-token")
-    assert await entrypoint.main() == AUTH_REQUIRED_EXIT_CODE
+    if token_rejected:
+        assert await entrypoint.main() == AUTH_REQUIRED_EXIT_CODE
 
     client_factory.assert_called_once()
     sender_factory.assert_called_once()
     sender.send.assert_awaited_once()
-    assert "Повторно войдите" in sender.send.await_args.args[0]
+    assert notice_text in sender.send.await_args.args[0]
+    assert ("обновите MAX_TOKEN" in sender.send.await_args.args[0]) is token_rejected
     assert settings.max_token not in sender.send.await_args.args[0]
     sender.stop.assert_awaited_once()
-    markers = list((tmp_path / "max-auth").iterdir())
-    assert len(markers) == 1
-    assert settings.max_token not in markers[0].name
-    assert markers[0].read_bytes() == b""
+    markers = list((tmp_path / "max-auth").glob("*"))
+    assert len(markers) == int(token_rejected)
+    if token_rejected:
+        assert settings.max_token not in markers[0].name
+        assert markers[0].read_bytes() == b""
 
 
 def test_private_diagnostics_do_not_render_message_arguments_or_exception(capsys):

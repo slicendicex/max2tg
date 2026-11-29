@@ -162,6 +162,18 @@ class TestOnCancel:
 
 class TestOnTextReply:
     @pytest.mark.asyncio
+    async def test_replies_warning_while_max_is_authorizing(self):
+        max_client = MagicMock(ready_session=None)
+        max_client.send_message = AsyncMock()
+        update = _make_message_update("Hello")
+        ctx = _make_context(user_data={PENDING_REPLY_KEY: 42}, bot_data={"max_client": max_client})
+
+        await _on_text_reply(update, ctx)
+
+        max_client.send_message.assert_not_awaited()
+        assert "не подключён" in update.message.reply_text.await_args.args[0]
+
+    @pytest.mark.asyncio
     async def test_sends_to_max_in_private_chat(self):
         """Regression: NameError on 'elements' must not occur in private/DM chats."""
         max_client = MagicMock()
@@ -391,6 +403,23 @@ def _make_max_client(attach=None, send_ok=True):
 
 
 class TestOnMediaReply:
+    @pytest.mark.asyncio
+    async def test_never_sends_attachment_using_a_new_session(self):
+        max_client = _make_max_client()
+        max_client.ready_session = object()
+        update = _make_media_update("photo")
+        ctx = _make_context(user_data={PENDING_REPLY_KEY: 42}, bot_data={"max_client": max_client})
+
+        async def upload(*args):
+            max_client.ready_session = object()
+            return {"fileId": "old-session-file"}
+
+        max_client.upload_file.side_effect = upload
+        await _on_media_reply(update, ctx)
+
+        max_client.send_message.assert_not_awaited()
+        assert "не подключён" in update.message.reply_text.await_args.args[0]
+
     @pytest.mark.asyncio
     async def test_photo_uploaded_and_sent(self):
         max_client = _make_max_client()
