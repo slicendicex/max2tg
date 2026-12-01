@@ -10,6 +10,7 @@ import time
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from enum import IntEnum
+from http import HTTPStatus
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -228,6 +229,44 @@ _HTTP_HEADERS = {
 # OK's video CDN rejects requests carrying the Origin header Max's own CDN expects,
 # so video downloads use this variant instead of _HTTP_HEADERS.
 _HTTP_HEADERS_NO_ORIGIN = {k: v for k, v in _HTTP_HEADERS.items() if k != "Origin"}
+
+
+def _photo_upload_header(headers, name: str, known: set[str]) -> str:
+    """Log recognised HTTP header values without parameters or arbitrary text."""
+    value = headers.get(name) if headers is not None else None
+    if not isinstance(value, str) or not value:
+        return "unknown"
+    value = value.partition(";")[0].strip().lower()
+    return value if value in known else "other"
+
+
+def _photo_upload_error_detail(error: Exception) -> str:
+    # aiohttp's exception text can include a signed URL, a header or part of a response.
+    message = getattr(error, "message", "")
+    if isinstance(message, str):
+        if message.startswith("Can not decode content-encoding: brotli (br)"):
+            return "Brotli (br) response decoding is unavailable"
+        if message.startswith("Can not decode content-encoding: zstandard (zstd)"):
+            return "Zstandard (zstd) response decoding is unavailable"
+    if isinstance(error, aiohttp.TooManyRedirects):
+        return "HTTP redirect limit exceeded"
+    if isinstance(error, aiohttp.ClientHttpProxyError):
+        return "HTTP proxy rejected CONNECT"
+    if isinstance(error, aiohttp.ContentTypeError):
+        return "unexpected response content type"
+    if isinstance(error, aiohttp.ClientResponseError):
+        if isinstance(error.__cause__, aiohttp.http_exceptions.HttpProcessingError):
+            return "HTTP response parser rejected the response"
+        return "HTTP response rejected"
+    if isinstance(error, TimeoutError):
+        return "HTTP upload timed out"
+    if isinstance(error, aiohttp.ClientPayloadError):
+        return "HTTP response body could not be read or decoded"
+    if isinstance(error, aiohttp.ClientConnectionError):
+        return "HTTP connection failed"
+    if isinstance(error, ValueError):
+        return "invalid HTTP upload data or response"
+    return "HTTP upload failed"
 
 
 class OpCode(IntEnum):
@@ -585,6 +624,9 @@ class MaxClient:
             if fut is not None and not fut.done():
                 fut.set_result(payload if cmd == 1 else {})
             if cmd == 3:
+                if op == OpCode.PHOTO_UPLOAD:
+                    log.warning("MAX rejected the photo upload slot request (op=%s seq=%s)", op, seq)
+                    return
                 preview = json.dumps(payload, ensure_ascii=False, default=_json_default)
                 log.warning("<<< ERROR op=%-4s seq=%s | %s", op, seq, self._mask_sensitive(preview)[:500])
                 return
@@ -675,23 +717,53 @@ class MaxClient:
 
     async def upload_photo(self, data: bytes) -> dict | None:
         """Prepare a native PHOTO attachment from a Telegram photo."""
+        host = status = status_source = headers = redirected = None
+
+        def failure(stage: str, detail: str, error: Exception | None = None) -> None:
+            try:
+                reason = HTTPStatus(status).phrase
+            except ValueError:
+                reason = "unknown"
+            log.warning(
+                "MAX photo upload failed: stage=%s host=%s status=%s status_source=%s reason=%s "
+                "request_content_type=multipart/form-data file_content_type=image/jpeg "
+                "response_content_type=%s response_content_encoding=%s bytes=%d redirected=%s "
+                "error=%s detail=%s",
+                stage, host or "unknown", status or "unknown", status_source or "unknown", reason,
+                _photo_upload_header(headers, "Content-Type", {
+                    "application/json", "application/problem+json", "application/xml",
+                    "application/octet-stream", "text/plain", "text/html", "text/xml",
+                }),
+                _photo_upload_header(headers, "Content-Encoding", {"br", "zstd", "gzip", "deflate", "identity"}),
+                len(data), "unknown" if redirected is None else "yes" if redirected else "no",
+                type(error).__name__ if error is not None else "none", detail,
+            )
+
         ws = self.ready_session
         if ws is None:
             return None
         slot = await self.cmd(OpCode.PHOTO_UPLOAD, {"count": 1, "profile": False})
         url = slot.get("url")
-        if self.ready_session is not ws or not isinstance(url, str) or not url:
+        if self.ready_session is not ws:
+            failure("slot", "MAX connection changed")
+            return None
+        if not isinstance(url, str) or not url:
+            failure("slot", "upload URL is missing")
             return None
         try:
             parsed = urlsplit(url)
             if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                failure("slot", "invalid HTTP upload URL")
                 return None
+            if re.fullmatch(r"[A-Za-z0-9.:-]{1,253}", parsed.hostname):
+                host = parsed.hostname
             query = parse_qs(parsed.query, keep_blank_values=True)
-        except ValueError:
+        except ValueError as error:
+            failure("slot", "invalid HTTP upload URL", error)
             return None
         photo_ids = set(query.get("photos", []) + query.get("photoIds", []))
         if len(photo_ids) > 1 or "" in photo_ids:
-            log.warning("PHOTO_UPLOAD slot does not identify a single photo")
+            failure("slot", "upload slot does not identify a single photo")
             return None
         photo_id = next(iter(photo_ids), None)
 
@@ -699,37 +771,58 @@ class MaxClient:
         close_after = session is None or session.closed
         if close_after:
             session = aiohttp.ClientSession(headers=_BROWSER_HEADERS, connector=self._make_connector())
+        stage = "http_request"
         try:
             form = aiohttp.FormData()
             form.add_field("file", data, filename="photo.jpg", content_type="image/jpeg")
             async with session.post(
                 url, data=form, headers=_HTTP_HEADERS, timeout=aiohttp.ClientTimeout(total=300),
             ) as resp:
-                if resp.status != 200:
-                    log.warning("MAX photo upload failed: HTTP %s", resp.status)
+                status, status_source = resp.status, "response"
+                headers = resp.headers
+                redirected = bool(resp.history)
+                if status != 200:
+                    failure("http_status", "unexpected upload HTTP status")
                     return None
+                stage = "http_json"
                 result = await resp.json(content_type=None)
         except (aiohttp.ClientError, OSError, ValueError) as error:
-            log.warning("MAX photo upload failed: %s", type(error).__name__)
+            if isinstance(error, aiohttp.ClientResponseError):
+                if status is None and error.status:
+                    status, status_source = error.status, "exception"
+                if headers is None:
+                    headers = error.headers
+                if error.history:
+                    redirected = True
+                    if status is None:
+                        status, status_source = error.history[-1].status, "redirect"
+                    if headers is None:
+                        headers = error.history[-1].headers
+            failure(stage, _photo_upload_error_detail(error), error)
             return None
         finally:
             if close_after:
                 await session.close()
 
-        if self.ready_session is not ws or not isinstance(result, dict) or "error_msg" in result:
+        if self.ready_session is not ws:
+            failure("http_result", "MAX connection changed")
+            return None
+        if not isinstance(result, dict) or "error_msg" in result:
+            failure("http_result", "invalid or rejected photo upload result")
             return None
         photos = result.get("photos")
         if not isinstance(photos, dict):
+            failure("http_result", "photos mapping is missing")
             return None
         if photo_id is None:
             if len(photos) != 1:
-                log.warning("MAX did not return a single result for PHOTO_UPLOAD")
+                failure("http_result", "photo upload result is ambiguous")
                 return None
             photo_id = next(iter(photos))
         photo = photos.get(photo_id)
         token = photo.get("token") if isinstance(photo, dict) else None
         if not isinstance(token, str) or not token.strip():
-            log.warning("MAX photo upload response is missing the token for the expected photo")
+            failure("http_result", "expected photo token is missing")
             return None
         return {"_type": "PHOTO", "photoToken": token}
 

@@ -1049,7 +1049,7 @@ async def test_upload_photo_rejects_missing_or_ambiguous_tokens(body):
     client._ws = Mock(closed=False)
     client._my_id = 1
     client.cmd = AsyncMock(return_value={"url": "https://example.invalid/upload"})
-    response = AsyncMock(status=200)
+    response = AsyncMock(status=200, headers={}, history=())
     response.json.return_value = body
     client._session = Mock(closed=False)
     client._session.post.return_value = AsyncMock()
@@ -1070,7 +1070,7 @@ async def test_upload_photo_matches_the_slot_photo_id(query, photos, expected, p
     client._ws = Mock(closed=False)
     client._my_id = 1
     client.cmd = AsyncMock(return_value={"url": f"https://example.invalid/upload?{query}"})
-    response = AsyncMock(status=200)
+    response = AsyncMock(status=200, headers={}, history=())
     response.json.return_value = {"photos": photos}
     client._session = Mock(closed=False)
     client._session.post.return_value = AsyncMock()
@@ -1080,6 +1080,110 @@ async def test_upload_photo_matches_the_slot_photo_id(query, photos, expected, p
 
     assert result == ({"_type": "PHOTO", "photoToken": expected} if expected is not None else None)
     assert client._session.post.call_count == posts
+
+
+async def test_photo_http_exception_logs_safe_encoding_detail(caplog):
+    from aiohttp import RequestInfo
+    from aiohttp.http_exceptions import HttpProcessingError
+    from multidict import CIMultiDict
+    from yarl import URL
+
+    client = _make_client()
+    client._ws = Mock(closed=False)
+    client._my_id = 1
+    slot_url = "https://upload.example.invalid/private-path?signature=private-signature"
+    client.cmd = AsyncMock(return_value={"url": slot_url})
+    error = aiohttp.ClientResponseError(
+        RequestInfo(URL(slot_url), "POST", CIMultiDict({"Authorization": "private-token"})),
+        (),
+        status=400,
+        message="Can not decode content-encoding: zstandard (zstd). private-exception",
+        headers=CIMultiDict({
+            "Content-Type": "text/html; token=private-content-type",
+            "Content-Encoding": "zstd",
+            "Location": "https://redirect.example.invalid/private-redirect",
+        }),
+    )
+    error.__cause__ = HttpProcessingError(code=400, message="private-parser-error")
+    client._session = Mock(closed=False)
+    client._session.post.return_value = AsyncMock()
+    client._session.post.return_value.__aenter__.side_effect = error
+
+    assert await client.upload_photo(b"private-photo-body") is None
+
+    assert "stage=http_request host=upload.example.invalid status=400 status_source=exception" in caplog.text
+    assert "response_content_type=text/html response_content_encoding=zstd bytes=18 redirected=unknown" in caplog.text
+    assert "error=ClientResponseError detail=Zstandard (zstd) response decoding is unavailable" in caplog.text
+    assert "private-" not in caplog.text
+    assert "https://" not in caplog.text
+
+
+async def test_photo_http_status_after_redirect_logs_no_url_headers_or_body(caplog):
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    client = _make_client()
+    client._ws = Mock(closed=False)
+    client._my_id = 1
+    requests = []
+
+    async def redirect(request):
+        requests.append(request.method)
+        raise web.HTTPFound(location="/end?sig=private-redirect-token")
+
+    async def reject(request):
+        requests.append(request.method)
+        return web.Response(status=403, body=b"private-response", headers={
+            "Content-Type": "text/html; token=private-content-type",
+            "Set-Cookie": "session=private-cookie",
+        })
+
+    app = web.Application()
+    app.router.add_post("/upload", redirect)
+    app.router.add_get("/end", reject)
+    async with TestServer(app) as server, aiohttp.ClientSession() as session:
+        client.cmd = AsyncMock(return_value={
+            "url": str(server.make_url("/upload").with_query(sig="private-slot-token")),
+        })
+        client._session = session
+        assert await client.upload_photo(b"private-photo-body") is None
+
+    assert requests == ["POST", "GET"]
+    assert "stage=http_status host=127.0.0.1 status=403 status_source=response reason=Forbidden" in caplog.text
+    assert "response_content_type=text/html response_content_encoding=unknown bytes=18 redirected=yes" in caplog.text
+    assert "private-" not in caplog.text
+
+
+async def test_photo_json_failure_logs_only_known_metadata(caplog):
+    from json import JSONDecodeError
+
+    client = _make_client()
+    client._ws = Mock(closed=False)
+    client._my_id = 1
+    client.cmd = AsyncMock(return_value={"url": "https://upload.example.invalid/?token=private-slot"})
+    response = AsyncMock(status=200, history=(), headers={"Content-Type": "application/private-secret"})
+    response.json.side_effect = JSONDecodeError("private-error", "private-response", 0)
+    client._session = Mock(closed=False)
+    client._session.post.return_value = AsyncMock()
+    client._session.post.return_value.__aenter__.return_value = response
+
+    assert await client.upload_photo(b"fixture") is None
+
+    assert "stage=http_json host=upload.example.invalid status=200 status_source=response" in caplog.text
+    assert "response_content_type=other" in caplog.text
+    assert "redirected=no error=JSONDecodeError" in caplog.text
+    assert "private-" not in caplog.text
+
+
+async def test_photo_slot_rejection_does_not_log_server_payload(caplog):
+    client = _make_client()
+    await client._handle({
+        "cmd": 3, "seq": 1, "opcode": OpCode.PHOTO_UPLOAD,
+        "payload": {"url": "https://upload.example.invalid/?token=private-slot", "message": "private-error"},
+    })
+
+    assert "rejected the photo upload slot" in caplog.text
+    assert "private-" not in caplog.text
 
 
 class TestSendMessageAttaches:
