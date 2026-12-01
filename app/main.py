@@ -15,7 +15,7 @@ from app.max_auth import AUTH_REQUIRED_EXIT_CODE, is_rejected, remember_rejected
 from app.max_client import MaxAuthorizationError, MaxLoginError, MaxTokenRejectedError
 from app.max_listener import create_max_client
 from app.process_lock import acquire
-from app.tg_handler import build_tg_app
+from app.tg_handler import build_tg_app, stop_media_groups
 from app.tg_sender import TelegramSender
 
 threading.stack_size(524288)
@@ -192,8 +192,11 @@ async def main() -> int:
         try:
             try:
                 if tg_app:
-                    await tg_app.updater.stop()
-                    await tg_app.stop()
+                    try:
+                        await tg_app.updater.stop()
+                        await tg_app.stop()
+                    finally:
+                        await stop_media_groups(tg_app)
                     await tg_app.shutdown()
             finally:
                 await sender.stop()

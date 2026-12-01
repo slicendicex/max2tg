@@ -1,7 +1,9 @@
+import asyncio
 import html
 import logging
+from dataclasses import dataclass, field
 
-from telegram import Update
+from telegram import Message, Update
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -12,7 +14,7 @@ from telegram.ext import (
 )
 import telegram.constants
 
-from app.max_client import MaxClient
+from app.max_client import MaxClient, normalize_max_id
 
 log = logging.getLogger(__name__)
 
@@ -21,6 +23,96 @@ PENDING_REPLY_LABEL_KEY = "pending_reply_label"
 _MAX_UNAVAILABLE = "⚠️ Max клиент не подключён."
 
 _ALLOWED_CHAT_ID_KEY = "allowed_chat_id"
+_MEDIA_GROUPS_KEY = "tg_media_groups"
+_PENDING_REPLY_CHAT_KEY = "pending_reply_telegram_chat_id"
+_PENDING_REPLY_UPDATE_KEY = "pending_reply_telegram_update_id"
+_ALBUM_IDLE_SECONDS = 1.5
+_ALBUM_MAX_WAIT_SECONDS = 8
+_ALBUM_MAX_ITEMS = 10
+_ALBUM_MAX_ACTIVE = 8
+_ALBUM_PARALLEL_UPLOADS = 2
+_ALBUM_HISTORY_SECONDS = 24 * 60 * 60
+
+_AlbumKey = tuple[int, int, str]
+
+
+@dataclass
+class _Album:
+    client: MaxClient
+    session: object
+    target: int
+    label: str | None
+    started_at: float
+    last_item_at: float
+    items: dict[int, Message] = field(default_factory=dict)
+    seen: set[int] = field(default_factory=set)
+    collecting: bool = True
+    sending: bool = False
+    cancelled: bool = False
+    task: asyncio.Task[None] = field(init=False)
+
+
+@dataclass
+class _ClosedAlbum:
+    expires_at: float
+    seen: set[int]
+    warn_late: bool
+
+
+class _MediaGroups:
+    def __init__(self):
+        self.active: dict[_AlbumKey, _Album] = {}
+        self.closed: dict[_AlbumKey, _ClosedAlbum] = {}
+        self.upload_slots = asyncio.Semaphore(_ALBUM_PARALLEL_UPLOADS)
+
+    def prune(self, now: float) -> None:
+        # Completed groups are inserted in expiry order.
+        while self.closed:
+            key = next(iter(self.closed))
+            if self.closed[key].expires_at > now:
+                break
+            del self.closed[key]
+
+    def remember(self, key: _AlbumKey, seen: set[int], *, warn_late: bool) -> None:
+        now = asyncio.get_running_loop().time()
+        self.closed[key] = _ClosedAlbum(now + _ALBUM_HISTORY_SECONDS, seen, warn_late)
+
+    def finished(self, key: _AlbumKey, album: _Album, task: asyncio.Task) -> None:
+        del self.active[key]
+        self.remember(key, album.seen, warn_late=not album.cancelled)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            log.error("Telegram album task failed", exc_info=error)
+
+    def cancel_for(self, chat_id: int, user_id: int) -> tuple[bool, bool]:
+        cancelled = sending = False
+        for key, album in self.active.items():
+            if key[:2] != (chat_id, user_id) or album.cancelled or album.task.done():
+                continue
+            if album.sending:
+                sending = True
+            else:
+                album.cancelled = True
+                album.task.cancel()
+                cancelled = True
+        return cancelled, sending
+
+
+async def stop_media_groups(app: Application) -> None:
+    groups = app.bot_data.get(_MEDIA_GROUPS_KEY)
+    if groups is None:
+        return
+    tasks = []
+    for album in groups.active.values():
+        album.cancelled = True
+        album.task.cancel()
+        tasks.append(album.task)
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _take_reply(user_data) -> tuple[int | str | None, str | None]:
+    user_data.pop(_PENDING_REPLY_CHAT_KEY, None)
+    user_data.pop(_PENDING_REPLY_UPDATE_KEY, None)
+    return user_data.pop(PENDING_REPLY_KEY, None), user_data.pop(PENDING_REPLY_LABEL_KEY, None)
 
 
 async def _on_reply_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -48,6 +140,8 @@ async def _on_reply_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         max_chat_id = chat_id_str
 
     context.user_data[PENDING_REPLY_KEY] = max_chat_id
+    context.user_data[_PENDING_REPLY_CHAT_KEY] = update.effective_chat.id
+    context.user_data[_PENDING_REPLY_UPDATE_KEY] = update.update_id
 
     source_text = query.message.text or query.message.caption or (query.message.poll.question if query.message.poll else "") or ""
     label = source_text.split("\n")[0] if source_text else str(max_chat_id)
@@ -65,11 +159,21 @@ async def _on_reply_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 async def _on_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Cancel pending reply."""
-    if context.user_data.pop(PENDING_REPLY_KEY, None):
-        context.user_data.pop(PENDING_REPLY_LABEL_KEY, None)
-        await update.message.reply_text("❌ Ответ отменён.", disable_notification=True)
+    target, _ = _take_reply(context.user_data)
+    groups = context.bot_data.get(_MEDIA_GROUPS_KEY)
+    cancelled, sending = (False, False)
+    if groups is not None and update.effective_chat is not None and update.effective_user is not None:
+        cancelled, sending = groups.cancel_for(update.effective_chat.id, update.effective_user.id)
+
+    if target is not None or cancelled:
+        text = "❌ Ответ отменён."
+        if sending:
+            text += " Уже начатую отправку другого альбома остановить нельзя."
+    elif sending:
+        text = "⚠️ Альбом уже отправляется. Остановить отправку нельзя."
     else:
-        await update.message.reply_text("Нет активного ответа для отмены.", disable_notification=True)
+        text = "Нет активного ответа для отмены."
+    await update.message.reply_text(text, disable_notification=True)
 
 
 def _with_sender_prefix(message, text: str) -> tuple[str, list]:
@@ -99,8 +203,7 @@ def _extract_media(message) -> tuple[object, str] | None:
 
 async def _on_text_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Forward user's text as a reply to Max."""
-    max_chat_id = context.user_data.pop(PENDING_REPLY_KEY, None)
-    label = context.user_data.pop(PENDING_REPLY_LABEL_KEY, None)
+    max_chat_id, label = _take_reply(context.user_data)
     if max_chat_id is None:
         return
 
@@ -123,9 +226,13 @@ async def _on_text_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def _on_media_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Forward user's photo/file/video/voice as a reply to Max."""
-    max_chat_id = context.user_data.pop(PENDING_REPLY_KEY, None)
-    label = context.user_data.pop(PENDING_REPLY_LABEL_KEY, None)
+    """Forward media as a reply to Max."""
+    if update.message is None:
+        return
+    if update.message.media_group_id is not None:
+        await _collect_media_group(update, context)
+        return
+    max_chat_id, label = _take_reply(context.user_data)
     if max_chat_id is None:
         return
 
@@ -139,18 +246,9 @@ async def _on_media_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if media is None:
         await update.message.reply_text("⚠️ Этот тип вложения не поддерживается.", disable_notification=True)
         return
-    obj, filename = media
-
     text, elements = _with_sender_prefix(update.message, update.message.caption or "")
     try:
-        # download_as_bytearray keeps the file's URL (which embeds the bot token) out of Max.
-        tg_file = await obj.get_file()
-        data = bytes(await tg_file.download_as_bytearray())
-        if max_client.ready_session is not session:
-            await update.message.reply_text(_MAX_UNAVAILABLE, disable_notification=True)
-            return
-
-        attach = await max_client.upload_file(data, filename)
+        attach = await _upload_media(max_client, media, session)
         if max_client.ready_session is not session:
             await update.message.reply_text(_MAX_UNAVAILABLE, disable_notification=True)
             return
@@ -167,6 +265,172 @@ async def _on_media_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     except Exception:
         log.exception("Failed to send file reply to Max chat %s", max_chat_id)
         await update.message.reply_text("⚠️ Ошибка при отправке файла в Max.", disable_notification=True)
+
+
+async def _send_album(album: _Album, groups: _MediaGroups) -> None:
+    loop = asyncio.get_running_loop()
+    while len(album.items) < _ALBUM_MAX_ITEMS:
+        deadline = min(album.last_item_at + _ALBUM_IDLE_SECONDS, album.started_at + _ALBUM_MAX_WAIT_SECONDS)
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(remaining)
+
+    album.collecting = False
+    messages = [album.items[key] for key in sorted(album.items)]
+    first = messages[0]
+    if len(messages) < 2:
+        await first.reply_text("⚠️ Получен только один элемент альбома. Отправьте альбом заново.",
+                               disable_notification=True)
+        return
+
+    async with groups.upload_slots:
+        await _upload_album(album, messages)
+
+
+async def _upload_album(album: _Album, messages: list[Message]) -> None:
+    first = messages[0]
+    text, elements = _with_sender_prefix(first, "\n\n".join(msg.caption for msg in messages if msg.caption))
+    attaches = []
+    for index, message in enumerate(messages, 1):
+        if album.cancelled:
+            return
+        if album.client.ready_session is not album.session:
+            await first.reply_text(f"{_MAX_UNAVAILABLE} Альбом не отправлен.", disable_notification=True)
+            return
+        media = _extract_media(message)
+        try:
+            attach = (
+                await _upload_media(album.client, media, album.session, require_ready=True)
+                if media else None
+            )
+        except Exception:
+            log.exception("Failed to upload Telegram album item %d", index)
+            attach = None
+        # upload_file can return normally when its wait for NOTIF_ATTACH is cancelled.
+        if album.cancelled:
+            return
+        if album.client.ready_session is not album.session:
+            await first.reply_text(f"{_MAX_UNAVAILABLE} Альбом не отправлен.", disable_notification=True)
+            return
+        if not attach:
+            await first.reply_text(
+                f"⚠️ Не удалось загрузить вложение {index} из {len(messages)}. Альбом не отправлен.",
+                disable_notification=True,
+            )
+            return
+        attaches.append(attach)
+
+    album.sending = True
+    try:
+        response = await album.client.send_message(album.target, text, elements, attaches=attaches)
+    except Exception:
+        log.exception("Failed to send Telegram album to Max")
+        response = None
+    if response and album.client.ready_session is album.session:
+        target = html.escape(str(album.label or album.target))
+        await first.reply_text(
+            f"✅ Альбом отправлен ({len(attaches)} влож.) → <b>{target}</b>",
+            parse_mode="HTML", disable_notification=True,
+        )
+    else:
+        await first.reply_text("⚠️ MAX не подтвердил отправку альбома. Проверьте чат в MAX.",
+                               disable_notification=True)
+
+
+async def _collect_media_group(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    chat = update.effective_chat
+    user = update.effective_user
+    if chat is None or user is None:
+        return
+    allowed_chat = context.bot_data.get(_ALLOWED_CHAT_ID_KEY)
+    if allowed_chat is not None and chat.id != allowed_chat:
+        return
+
+    key = (chat.id, user.id, message.media_group_id)
+    groups = context.bot_data.get(_MEDIA_GROUPS_KEY)
+    if groups is None:
+        groups = context.bot_data[_MEDIA_GROUPS_KEY] = _MediaGroups()
+    now = asyncio.get_running_loop().time()
+    groups.prune(now)
+
+    if record := groups.closed.get(key):
+        if message.message_id not in record.seen:
+            record.seen.add(message.message_id)
+            if record.warn_late:
+                await _report_late_album_item(message)
+        return
+
+    if album := groups.active.get(key):
+        if message.message_id in album.seen:
+            return
+        album.seen.add(message.message_id)
+        if album.cancelled:
+            return
+        if not album.collecting or len(album.items) >= _ALBUM_MAX_ITEMS:
+            await _report_late_album_item(message)
+            return
+        album.items[message.message_id] = message
+        album.last_item_at = now
+        return
+
+    user_data = context.user_data
+    reply_chat = user_data.get(_PENDING_REPLY_CHAT_KEY, chat.id)
+    selected_at = user_data.get(_PENDING_REPLY_UPDATE_KEY)
+    if (user_data.get(PENDING_REPLY_KEY) is None or reply_chat != chat.id
+            or (selected_at is not None and update.update_id <= selected_at)):
+        groups.remember(key, {message.message_id}, warn_late=False)
+        return
+    if len(groups.active) >= _ALBUM_MAX_ACTIVE:
+        groups.remember(key, {message.message_id}, warn_late=False)
+        await message.reply_text(
+            "⚠️ Слишком много альбомов в обработке. Отправьте альбом ещё раз чуть позже.",
+            disable_notification=True,
+        )
+        return
+    target, label = _take_reply(user_data)
+    max_chat_id = normalize_max_id(target)
+    if max_chat_id is None:
+        groups.remember(key, {message.message_id}, warn_late=False)
+        await message.reply_text("⚠️ Не удалось определить получателя альбома в Max.",
+                                 disable_notification=True)
+        return
+
+    client = context.bot_data.get("max_client")
+    session = client.ready_session if client is not None else None
+    if session is None:
+        groups.remember(key, {message.message_id}, warn_late=False)
+        await message.reply_text(f"{_MAX_UNAVAILABLE} Альбом не отправлен.", disable_notification=True)
+        return
+
+    album = _Album(client, session, max_chat_id, label, now, now,
+                   items={message.message_id: message}, seen={message.message_id})
+    album.task = asyncio.create_task(_send_album(album, groups))
+    groups.active[key] = album
+    album.task.add_done_callback(lambda task: groups.finished(key, album, task))
+
+
+async def _report_late_album_item(message: Message) -> None:
+    await message.reply_text(
+        "⚠️ Вложение пришло после окончания сбора альбома и не отправлено. "
+        "Выберите получателя и отправьте это вложение отдельно.",
+        disable_notification=True,
+    )
+
+
+async def _upload_media(
+    client: MaxClient, media: tuple[object, str], session: object, *, require_ready: bool = False,
+) -> dict | None:
+    obj, filename = media
+    # download_as_bytearray keeps the file URL containing the bot token out of Max.
+    tg_file = await obj.get_file()
+    data = bytes(await tg_file.download_as_bytearray())
+    if client.ready_session is not session:
+        return None
+    if require_ready:
+        return await client.upload_file(data, filename, require_ready=True)
+    return await client.upload_file(data, filename)
 
 
 def build_tg_app(token: str, max_client: MaxClient, allowed_chat_id: str,

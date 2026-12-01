@@ -1131,6 +1131,25 @@ class TestAttachReadyWait:
 
         assert await client.upload_file(b"x", "photo.jpg") is not None
 
+    async def test_album_upload_requires_ready_notification(self):
+        client = self._client()
+        client.ATTACH_READY_TIMEOUT_SEC = 0.01
+
+        assert await client.upload_file(b"x", "photo.jpg", require_ready=True) is None
+        assert client._attach_waiters == {}
+
+    async def test_attachment_notification_reports_processing_error(self):
+        client = self._client()
+        task = asyncio.create_task(client.upload_file(b"x", "photo.jpg", require_ready=True))
+        await _wait_registered(client)
+
+        await client._handle({"opcode": OpCode.NOTIF_ATTACH, "cmd": 0, "payload": {
+            "fileId": 5187728943, "error": "fixture.processing.failed",
+        }})
+
+        assert await asyncio.wait_for(task, timeout=1) is None
+        assert client._attach_waiters == {}
+
     @pytest.mark.asyncio
     async def test_waiter_cleaned_up_after_upload(self):
         client = self._client()

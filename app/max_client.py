@@ -600,17 +600,22 @@ class MaxClient:
             log.debug("<<< HEARTBEAT PING — sending ACK")
             await self._send(OpCode.HEARTBEAT_PING, {"interactive": True})
         elif op == OpCode.NOTIF_ATTACH:
-            self._resolve_attach_waiter(payload.get("fileId"))
+            self._resolve_attach_waiter(payload.get("fileId"), error=payload.get("error"))
         elif cmd != 1:
             preview = json.dumps(payload, ensure_ascii=False, default=_json_default)
             log.info("<<< EVENT op=%-4s cmd=%-3s | %s", op, cmd, self._mask_sensitive(preview)[:500])
 
-    def _resolve_attach_waiter(self, file_id) -> None:
-        """Mark an uploaded file as processed, releasing whoever waits to attach it."""
-        log.info("Attachment ready: fileId=%s", file_id)
+    def _resolve_attach_waiter(self, file_id, *, error=None) -> None:
+        """Resolve the matching upload waiter with the server's processing outcome."""
+        if file_id is None:
+            return
+        if error:
+            log.warning("MAX failed to process attachment: fileId=%s", file_id)
+        else:
+            log.info("Attachment ready: fileId=%s", file_id)
         fut = self._attach_waiters.get(str(file_id))
         if fut is not None and not fut.done():
-            fut.set_result(True)
+            fut.set_result(not error)
 
     def process_message(self, payload):
         if self._on_message_cb:
@@ -663,13 +668,14 @@ class MaxClient:
                  chat_id, len(attaches or []), "OK" if resp else "FAIL")
         return resp
 
-    async def upload_file(self, data: bytes, filename: str) -> dict | None:
+    async def upload_file(self, data: bytes, filename: str, *, require_ready: bool = False) -> dict | None:
         """Upload a file to Max and return an attach dict ready for send_message().
 
         Three steps: ask the server for an upload slot (opcode 87), POST the bytes
         there as multipart/form-data, then wait until the server reports the file
         processed (NOTIF_ATTACH) — attaching it any earlier is rejected with
-        "attachment.not.ready". Returns None if any step fails.
+        "attachment.not.ready". Returns None if any step fails. With
+        require_ready=True, a missing notification also fails the upload.
         """
         ws = self._ws
         ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
@@ -703,6 +709,9 @@ class MaxClient:
                 if not await asyncio.wait_for(ready, timeout=self.ATTACH_READY_TIMEOUT_SEC):
                     return None
             except asyncio.TimeoutError:
+                if require_ready:
+                    log.warning("No NOTIF_ATTACH for album fileId=%s; album upload failed", file_id)
+                    return None
                 # Best effort: try attaching anyway, the server will say if it is early.
                 log.warning("No NOTIF_ATTACH for %s (fileId=%s) in %ds — attaching anyway",
                             filename, file_id, self.ATTACH_READY_TIMEOUT_SEC)
