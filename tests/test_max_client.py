@@ -1038,7 +1038,66 @@ class TestUploadFile:
         client._post_file.assert_not_called()
 
 
+@pytest.mark.parametrize("body", [
+    {"photos": {}},
+    {"photos": {"1": {"token": ""}}},
+    {"photos": {"1": {"token": "x"}, "2": {"token": "y"}}},
+    {"error_msg": "fixture upload error"},
+])
+async def test_upload_photo_rejects_missing_or_ambiguous_tokens(body):
+    client = _make_client()
+    client._ws = Mock(closed=False)
+    client._my_id = 1
+    client.cmd = AsyncMock(return_value={"url": "https://example.invalid/upload"})
+    response = AsyncMock(status=200)
+    response.json.return_value = body
+    client._session = Mock(closed=False)
+    client._session.post.return_value = AsyncMock()
+    client._session.post.return_value.__aenter__.return_value = response
+
+    assert await client.upload_photo(b"fixture") is None
+
+
+@pytest.mark.parametrize("query, photos, expected, posts", [
+    ("photos=9007199254740993", {"9007199254740993": {"token": "matched"}}, "matched", 1),
+    ("photoIds=42", {"1": {"token": "other"}, "42": {"token": "matched"}}, "matched", 1),
+    ("photoIds=42", {"43": {"token": "wrong-photo"}}, None, 1),
+    ("photos=41&photoIds=42", {"42": {"token": "matched"}}, None, 0),
+    ("photoIds=", {"42": {"token": "matched"}}, None, 0),
+])
+async def test_upload_photo_matches_the_slot_photo_id(query, photos, expected, posts):
+    client = _make_client()
+    client._ws = Mock(closed=False)
+    client._my_id = 1
+    client.cmd = AsyncMock(return_value={"url": f"https://example.invalid/upload?{query}"})
+    response = AsyncMock(status=200)
+    response.json.return_value = {"photos": photos}
+    client._session = Mock(closed=False)
+    client._session.post.return_value = AsyncMock()
+    client._session.post.return_value.__aenter__.return_value = response
+
+    result = await client.upload_photo(b"fixture")
+
+    assert result == ({"_type": "PHOTO", "photoToken": expected} if expected is not None else None)
+    assert client._session.post.call_count == posts
+
+
 class TestSendMessageAttaches:
+    @pytest.mark.parametrize("use_rpc_directly", [False, True])
+    async def test_rejects_two_file_attachments_before_sending(self, use_rpc_directly):
+        client = _make_client()
+        client._ws = Mock(closed=False, send_bytes=AsyncMock())
+        client._my_id = 1
+        attaches = [{"_type": "FILE", "fileId": 1}, {"_type": "FILE", "fileId": 2}]
+        with pytest.raises(ValueError, match="at most one FILE"):
+            if use_rpc_directly:
+                await client.cmd(OpCode.SEND_MESSAGE, {"message": {"attaches": attaches}})
+            else:
+                await client.send_message(42, "fixture", attaches=attaches)
+
+        client._ws.send_bytes.assert_not_awaited()
+        assert not client._pending
+
     @pytest.mark.asyncio
     async def test_attaches_included_when_given(self):
         client = MaxClient(token="tok", device_id="dev")
@@ -1131,16 +1190,9 @@ class TestAttachReadyWait:
 
         assert await client.upload_file(b"x", "photo.jpg") is not None
 
-    async def test_album_upload_requires_ready_notification(self):
-        client = self._client()
-        client.ATTACH_READY_TIMEOUT_SEC = 0.01
-
-        assert await client.upload_file(b"x", "photo.jpg", require_ready=True) is None
-        assert client._attach_waiters == {}
-
     async def test_attachment_notification_reports_processing_error(self):
         client = self._client()
-        task = asyncio.create_task(client.upload_file(b"x", "photo.jpg", require_ready=True))
+        task = asyncio.create_task(client.upload_file(b"x", "photo.jpg"))
         await _wait_registered(client)
 
         await client._handle({"opcode": OpCode.NOTIF_ATTACH, "cmd": 0, "payload": {

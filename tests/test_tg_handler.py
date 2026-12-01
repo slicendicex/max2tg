@@ -401,6 +401,7 @@ def _make_max_client(attach=None, send_ok=True):
     client.upload_file = AsyncMock(return_value=attach if attach is not None else {
         "_type": "FILE", "fileId": "fid", "token": "tok", "name": "photo.jpg", "size": 9,
     })
+    client.upload_photo = AsyncMock(return_value={"_type": "PHOTO", "photoToken": "fixture"})
     client.send_message = AsyncMock(return_value={"ok": True} if send_ok else {})
     return client
 
@@ -604,7 +605,7 @@ def fast_album(monkeypatch):
 @pytest.mark.parametrize("count", [3, 10])
 async def test_album_sends_all_photos_in_message_order(count, fast_album):
     client = _make_max_client()
-    client.upload_file.side_effect = lambda data, filename, **kwargs: {"fileId": int(data)}
+    client.upload_photo.side_effect = lambda data: {"_type": "PHOTO", "photoToken": data.decode()}
     ctx = _make_context(user_data={PENDING_REPLY_KEY: 42}, bot_data={"max_client": client})
     ids = list(range(10, 10 + count))
 
@@ -612,43 +613,84 @@ async def test_album_sends_all_photos_in_message_order(count, fast_album):
         await _on_media_reply(_make_album_update(message_id), ctx)
     await _wait_for_album_delivery(ctx)
 
-    client.send_message.assert_awaited_once_with(42, "", [], attaches=[{"fileId": i} for i in ids])
-    assert all(call.kwargs == {"require_ready": True} for call in client.upload_file.await_args_list)
+    client.send_message.assert_awaited_once_with(42, "", [], attaches=[{"_type": "PHOTO", "photoToken": str(i)} for i in ids])
 
 
-@pytest.mark.parametrize("kinds", [("photo", "video"), ("document", "document", "document")])
-async def test_album_uses_one_max_request_with_ordered_attachments_and_captions(kinds, fast_album):
+async def test_photo_album_uses_native_http_uploads_and_one_ordered_max_request(fast_album):
+    from aiohttp import ClientSession, web
+    from aiohttp.test_utils import TestServer
+
     from app.max_client import MaxClient, OpCode, decode_frame
 
     client = MaxClient("fixture", "fixture-device")
     client._my_id = 1
     outbound = []
+    upload_bodies = []
 
-    async def send_bytes(frame):
-        request = decode_frame(frame)
-        outbound.append(request)
-        await client._handle({
-            "cmd": 1, "opcode": request["opcode"], "seq": request["seq"], "payload": {"message": {"id": 100}},
-        })
+    async def receive_photo(request):
+        part = await (await request.multipart()).next()
+        assert part.name == "file"
+        assert part.filename == "photo.jpg"
+        assert part.headers["Content-Type"] == "image/jpeg"
+        body = bytes(await part.read())
+        upload_bodies.append(body)
+        return web.json_response({"photos": {"fixture-id": {"token": f"photo-{body.decode()}"}}})
 
-    client._ws = MagicMock(closed=False, send_bytes=AsyncMock(side_effect=send_bytes))
-    client.upload_file = AsyncMock(side_effect=lambda data, filename, **kwargs: {"_type": "FILE", "name": filename})
-    ctx = _make_context(user_data={PENDING_REPLY_KEY: -42}, bot_data={"max_client": client})
+    app = web.Application()
+    app.router.add_post("/photo", receive_photo)
+    async with TestServer(app) as server, ClientSession() as session:
+        client._session = session
 
-    for index, kind in reversed(list(enumerate(kinds))):
-        caption = ("первый <текст>", "вторая подпись 📎", "")[index]
-        await _on_media_reply(_make_album_update(10 + index, kind, caption), ctx)
+        async def send_bytes(frame):
+            request = decode_frame(frame)
+            outbound.append(request)
+            op = request["opcode"]
+            cmd = 1
+            if op == OpCode.PHOTO_UPLOAD:
+                assert request["payload"] == {"count": 1, "profile": False}
+                payload = {"url": str(server.make_url("/photo").with_query(photoIds="fixture-id"))}
+            else:
+                assert op == OpCode.SEND_MESSAGE
+                attaches = request["payload"]["message"]["attaches"]
+                if sum(attach["_type"] == "FILE" for attach in attaches) > 1:
+                    cmd = 3
+                    payload = {"error": "proto.payload", "message": "Must be only one FILE attachment"}
+                else:
+                    assert all(attach["_type"] == "PHOTO" for attach in attaches)
+                    payload = {"message": {"id": 100}}
+            await client._handle({"cmd": cmd, "opcode": op, "seq": request["seq"], "payload": payload})
+
+        client._ws = MagicMock(closed=False, send_bytes=AsyncMock(side_effect=send_bytes))
+        ctx = _make_context(user_data={PENDING_REPLY_KEY: -42}, bot_data={"max_client": client})
+        first = _make_album_update(10, caption="первая подпись")
+        await _on_media_reply(_make_album_update(11, caption="вторая подпись"), ctx)
+        await _on_media_reply(first, ctx)
+        await _wait_for_album_delivery(ctx)
+
+    assert [request["opcode"] for request in outbound] == [
+        OpCode.PHOTO_UPLOAD, OpCode.PHOTO_UPLOAD, OpCode.SEND_MESSAGE,
+    ]
+    assert upload_bodies == [b"10", b"11"]
+    assert outbound[-1]["payload"]["chatId"] == -42
+    message = outbound[-1]["payload"]["message"]
+    assert message["text"] == "первая подпись\n\nвторая подпись"
+    assert message["attaches"] == [{"_type": "PHOTO", "photoToken": f"photo-{i}"} for i in (10, 11)]
+    assert "Альбом отправлен" in first.message.reply_text.await_args.args[0]
+
+
+@pytest.mark.parametrize("kinds", [("photo", "video"), ("document", "document"), ("video", "video")])
+async def test_non_photo_group_is_reported_without_uploading(kinds, fast_album):
+    client = _make_max_client()
+    ctx = _make_context(user_data={PENDING_REPLY_KEY: 42}, bot_data={"max_client": client})
+    first = _make_album_update(10, kinds[0])
+    await _on_media_reply(first, ctx)
+    await _on_media_reply(_make_album_update(11, kinds[1]), ctx)
     await _wait_for_album_delivery(ctx)
 
-    request, = outbound
-    assert request["opcode"] == OpCode.SEND_MESSAGE
-    assert request["payload"]["chatId"] == -42
-    message = request["payload"]["message"]
-    assert message["text"] == "первый <текст>\n\nвторая подпись 📎"
-    assert message["attaches"] == [
-        {"_type": "FILE", "name": "photo.jpg" if kind == "photo" else f"{10 + i}.{kind}"}
-        for i, kind in enumerate(kinds)
-    ]
+    client.upload_file.assert_not_awaited()
+    client.upload_photo.assert_not_awaited()
+    client.send_message.assert_not_awaited()
+    assert "только альбомы из фотографий" in first.message.reply_text.await_args.args[0]
 
 
 async def test_album_waits_for_delayed_items(monkeypatch):
@@ -660,18 +702,18 @@ async def test_album_waits_for_delayed_items(monkeypatch):
     await asyncio.sleep(0.09)
     await _on_media_reply(_make_album_update(12), ctx)
     await asyncio.sleep(0.09)
-    client.upload_file.assert_not_awaited()
+    client.upload_photo.assert_not_awaited()
     await _on_media_reply(_make_album_update(11), ctx)
     await _wait_for_album_delivery(ctx)
 
     client.send_message.assert_awaited_once()
-    assert [call.args[0] for call in client.upload_file.await_args_list] == [b"10", b"11", b"12"]
+    assert [call.args[0] for call in client.upload_photo.await_args_list] == [b"10", b"11", b"12"]
 
 
 @pytest.mark.parametrize("failure", [None, OSError("fixture upload failure")])
 async def test_album_upload_failure_does_not_send_partial_album(failure, fast_album):
     client = _make_max_client()
-    client.upload_file.side_effect = [{"fileId": 10}, failure]
+    client.upload_photo.side_effect = [{"_type": "PHOTO", "photoToken": "10"}, failure]
     ctx = _make_context(user_data={PENDING_REPLY_KEY: 42}, bot_data={"max_client": client})
     first = _make_album_update(10)
     await _on_media_reply(first, ctx)
@@ -689,12 +731,12 @@ async def test_album_keeps_original_target_during_upload_and_ignores_duplicates(
     uploading = asyncio.Event()
     resume = asyncio.Event()
 
-    async def upload(data, filename, **kwargs):
+    async def upload(data):
         uploading.set()
         await resume.wait()
-        return {"fileId": int(data)}
+        return {"_type": "PHOTO", "photoToken": data.decode()}
 
-    client.upload_file.side_effect = upload
+    client.upload_photo.side_effect = upload
     ctx = _make_context(user_data={PENDING_REPLY_KEY: 42}, bot_data={"max_client": client, "allowed_chat_id": -100})
     await _on_media_reply(_make_album_update(10), ctx)
     await _on_media_reply(_make_album_update(11), ctx)
@@ -712,8 +754,8 @@ async def test_album_keeps_original_target_during_upload_and_ignores_duplicates(
     await _on_media_reply(late, ctx)
     await _on_media_reply(late, ctx)
 
-    client.send_message.assert_awaited_once_with(42, "", [], attaches=[{"fileId": 10}, {"fileId": 11}])
-    assert client.upload_file.await_count == 2
+    client.send_message.assert_awaited_once_with(42, "", [], attaches=[{"_type": "PHOTO", "photoToken": "10"}, {"_type": "PHOTO", "photoToken": "11"}])
+    assert client.upload_photo.await_count == 2
     assert ctx.user_data[PENDING_REPLY_KEY] == 99
     late.message.reply_text.assert_awaited_once()
     assert "не отправлено" in late.message.reply_text.await_args.args[0]
@@ -729,9 +771,9 @@ async def test_cancel_album_and_ignore_late_items(during_upload, fast_album):
         try:
             await asyncio.Future()
         except asyncio.CancelledError:
-            return {"fileId": 10}
+            return {"_type": "PHOTO", "photoToken": "10"}
 
-    client.upload_file.side_effect = upload
+    client.upload_photo.side_effect = upload
     ctx = _make_context(user_data={PENDING_REPLY_KEY: 42}, bot_data={"max_client": client})
     await _on_media_reply(_make_album_update(10), ctx)
     if during_upload:
@@ -758,16 +800,16 @@ async def test_album_aborts_on_max_disconnect_or_session_change(new_session, fas
 
     async def upload(*args, **kwargs):
         client.ready_session = new_session
-        return {"fileId": 10}
+        return {"_type": "PHOTO", "photoToken": "10"}
 
-    client.upload_file.side_effect = upload
+    client.upload_photo.side_effect = upload
     ctx = _make_context(user_data={PENDING_REPLY_KEY: 42}, bot_data={"max_client": client})
     first = _make_album_update(10)
     await _on_media_reply(first, ctx)
     await _on_media_reply(_make_album_update(11), ctx)
     await _wait_for_album_delivery(ctx)
 
-    client.upload_file.assert_awaited_once()
+    client.upload_photo.assert_awaited_once()
     client.send_message.assert_not_awaited()
     assert "Альбом не отправлен" in first.message.reply_text.await_args.args[0]
 
@@ -829,7 +871,7 @@ async def test_album_with_one_received_element_is_reported_as_incomplete(fast_al
     await _on_media_reply(update, ctx)
     await _wait_for_album_delivery(ctx)
 
-    client.upload_file.assert_not_awaited()
+    client.upload_photo.assert_not_awaited()
     client.send_message.assert_not_awaited()
     assert "только один элемент" in update.message.reply_text.await_args.args[0]
 
@@ -864,7 +906,7 @@ async def test_stopping_telegram_cancels_album_collection(fast_album):
     await stop_media_groups(app)
 
     assert not ctx.bot_data["tg_media_groups"].active
-    client.upload_file.assert_not_awaited()
+    client.upload_photo.assert_not_awaited()
     client.send_message.assert_not_awaited()
 
 
@@ -874,7 +916,7 @@ async def test_concurrent_albums_keep_separate_targets_and_bound_uploads(fast_al
     resume = asyncio.Event()
     in_flight = peak = 0
 
-    async def upload(data, filename, **kwargs):
+    async def upload(data):
         nonlocal in_flight, peak
         in_flight += 1
         peak = max(peak, in_flight)
@@ -882,11 +924,11 @@ async def test_concurrent_albums_keep_separate_targets_and_bound_uploads(fast_al
             started.set()
         try:
             await resume.wait()
-            return {"fileId": int(data)}
+            return {"_type": "PHOTO", "photoToken": data.decode()}
         finally:
             in_flight -= 1
 
-    client.upload_file.side_effect = upload
+    client.upload_photo.side_effect = upload
     ctx = _make_context(bot_data={"max_client": client})
     for target in (1, 2, 3):
         ctx.user_data[PENDING_REPLY_KEY] = target
@@ -896,13 +938,13 @@ async def test_concurrent_albums_keep_separate_targets_and_bound_uploads(fast_al
 
     try:
         await asyncio.wait_for(started.wait(), timeout=1)
-        assert client.upload_file.await_count == 2
+        assert client.upload_photo.await_count == 2
     finally:
         resume.set()
         await _wait_for_album_delivery(ctx)
 
     assert peak == 2
-    assert {call.args[0]: [attach["fileId"] for attach in call.kwargs["attaches"]]
+    assert {call.args[0]: [int(attach["photoToken"]) for attach in call.kwargs["attaches"]]
             for call in client.send_message.await_args_list} == {1: [10, 11], 2: [20, 21], 3: [30, 31]}
     assert client.send_message.await_count == 3
 

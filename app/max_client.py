@@ -11,7 +11,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 import lz4.block
@@ -244,6 +244,7 @@ class OpCode(IntEnum):
     GET_MESSAGES = 49
     SEND_MESSAGE = 64
     EDIT_MESSAGE = 67
+    PHOTO_UPLOAD = 80
     GET_VIDEO_URL = 83
     FILE_UPLOAD = 87
     GET_FILE_URL = 88
@@ -343,6 +344,10 @@ class MaxClient:
         return seq
 
     async def _send_frame(self, ws, opcode: int, payload: dict, seq: int) -> None:
+        if opcode == OpCode.SEND_MESSAGE:
+            attaches = payload.get("message", {}).get("attaches") or []
+            if sum(attach.get("_type") == "FILE" for attach in attaches) > 1:
+                raise ValueError("MAX accepts at most one FILE attachment per message")
         frame = encode_frame(cmd=0, seq=seq, opcode=opcode, payload=payload)
         payload_preview = json.dumps(payload, ensure_ascii=False, default=_json_default)
         log.debug(">>> SEND op=%d seq=%d | %s", opcode, seq, self._mask_sensitive(payload_preview)[:800])
@@ -648,7 +653,7 @@ class MaxClient:
     async def send_message(self, chat_id, text: str, elements=None, attaches=None) -> dict:
         """Send a message to a Max chat. Returns the server response.
 
-        attaches: list of attach dicts as returned by upload_file().
+        attaches: list of prepared MAX attachments.
         """
         if elements is None:
             elements = []
@@ -668,14 +673,73 @@ class MaxClient:
                  chat_id, len(attaches or []), "OK" if resp else "FAIL")
         return resp
 
-    async def upload_file(self, data: bytes, filename: str, *, require_ready: bool = False) -> dict | None:
+    async def upload_photo(self, data: bytes) -> dict | None:
+        """Prepare a native PHOTO attachment from a Telegram photo."""
+        ws = self.ready_session
+        if ws is None:
+            return None
+        slot = await self.cmd(OpCode.PHOTO_UPLOAD, {"count": 1, "profile": False})
+        url = slot.get("url")
+        if self.ready_session is not ws or not isinstance(url, str) or not url:
+            return None
+        try:
+            parsed = urlsplit(url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                return None
+            query = parse_qs(parsed.query, keep_blank_values=True)
+        except ValueError:
+            return None
+        photo_ids = set(query.get("photos", []) + query.get("photoIds", []))
+        if len(photo_ids) > 1 or "" in photo_ids:
+            log.warning("PHOTO_UPLOAD slot does not identify a single photo")
+            return None
+        photo_id = next(iter(photo_ids), None)
+
+        session = self._session
+        close_after = session is None or session.closed
+        if close_after:
+            session = aiohttp.ClientSession(headers=_BROWSER_HEADERS, connector=self._make_connector())
+        try:
+            form = aiohttp.FormData()
+            form.add_field("file", data, filename="photo.jpg", content_type="image/jpeg")
+            async with session.post(
+                url, data=form, headers=_HTTP_HEADERS, timeout=aiohttp.ClientTimeout(total=300),
+            ) as resp:
+                if resp.status != 200:
+                    log.warning("MAX photo upload failed: HTTP %s", resp.status)
+                    return None
+                result = await resp.json(content_type=None)
+        except (aiohttp.ClientError, OSError, ValueError) as error:
+            log.warning("MAX photo upload failed: %s", type(error).__name__)
+            return None
+        finally:
+            if close_after:
+                await session.close()
+
+        if self.ready_session is not ws or not isinstance(result, dict) or "error_msg" in result:
+            return None
+        photos = result.get("photos")
+        if not isinstance(photos, dict):
+            return None
+        if photo_id is None:
+            if len(photos) != 1:
+                log.warning("MAX did not return a single result for PHOTO_UPLOAD")
+                return None
+            photo_id = next(iter(photos))
+        photo = photos.get(photo_id)
+        token = photo.get("token") if isinstance(photo, dict) else None
+        if not isinstance(token, str) or not token.strip():
+            log.warning("MAX photo upload response is missing the token for the expected photo")
+            return None
+        return {"_type": "PHOTO", "photoToken": token}
+
+    async def upload_file(self, data: bytes, filename: str) -> dict | None:
         """Upload a file to Max and return an attach dict ready for send_message().
 
         Three steps: ask the server for an upload slot (opcode 87), POST the bytes
         there as multipart/form-data, then wait until the server reports the file
         processed (NOTIF_ATTACH) — attaching it any earlier is rejected with
-        "attachment.not.ready". Returns None if any step fails. With
-        require_ready=True, a missing notification also fails the upload.
+        "attachment.not.ready". Returns None if any step fails.
         """
         ws = self._ws
         ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
@@ -709,9 +773,6 @@ class MaxClient:
                 if not await asyncio.wait_for(ready, timeout=self.ATTACH_READY_TIMEOUT_SEC):
                     return None
             except asyncio.TimeoutError:
-                if require_ready:
-                    log.warning("No NOTIF_ATTACH for album fileId=%s; album upload failed", file_id)
-                    return None
                 # Best effort: try attaching anyway, the server will say if it is early.
                 log.warning("No NOTIF_ATTACH for %s (fileId=%s) in %ds — attaching anyway",
                             filename, file_id, self.ATTACH_READY_TIMEOUT_SEC)
@@ -791,7 +852,7 @@ class MaxClient:
     @staticmethod
     def _mask_sensitive(text: str) -> str:
         """Best-effort masking for secrets in logs."""
-        masked = re.sub(r'("token"\s*:\s*")[^"]+(")', r'\1***\2', text, flags=re.IGNORECASE)
+        masked = re.sub(r'("(?:token|photoToken)"\s*:\s*")[^"]+(")', r'\1***\2', text, flags=re.IGNORECASE)
         masked = re.sub(r'(MAX_TOKEN=)[^\s]+', r'\1***', masked, flags=re.IGNORECASE)
         return masked
 

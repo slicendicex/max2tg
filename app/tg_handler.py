@@ -248,7 +248,9 @@ async def _on_media_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     text, elements = _with_sender_prefix(update.message, update.message.caption or "")
     try:
-        attach = await _upload_media(max_client, media, session)
+        obj, filename = media
+        data = await _download_media(obj)
+        attach = await max_client.upload_file(data, filename) if max_client.ready_session is session else None
         if max_client.ready_session is not session:
             await update.message.reply_text(_MAX_UNAVAILABLE, disable_notification=True)
             return
@@ -284,6 +286,14 @@ async def _send_album(album: _Album, groups: _MediaGroups) -> None:
                                disable_notification=True)
         return
 
+    if any(not message.photo for message in messages):
+        await first.reply_text(
+            "⚠️ В Max пока пересылаются только альбомы из фотографий. "
+            "Отправьте остальные вложения отдельными сообщениями.",
+            disable_notification=True,
+        )
+        return
+
     async with groups.upload_slots:
         await _upload_album(album, messages)
 
@@ -298,16 +308,12 @@ async def _upload_album(album: _Album, messages: list[Message]) -> None:
         if album.client.ready_session is not album.session:
             await first.reply_text(f"{_MAX_UNAVAILABLE} Альбом не отправлен.", disable_notification=True)
             return
-        media = _extract_media(message)
         try:
-            attach = (
-                await _upload_media(album.client, media, album.session, require_ready=True)
-                if media else None
-            )
+            data = await _download_media(message.photo[-1])
+            attach = await album.client.upload_photo(data) if album.client.ready_session is album.session else None
         except Exception:
             log.exception("Failed to upload Telegram album item %d", index)
             attach = None
-        # upload_file can return normally when its wait for NOTIF_ATTACH is cancelled.
         if album.cancelled:
             return
         if album.client.ready_session is not album.session:
@@ -419,18 +425,10 @@ async def _report_late_album_item(message: Message) -> None:
     )
 
 
-async def _upload_media(
-    client: MaxClient, media: tuple[object, str], session: object, *, require_ready: bool = False,
-) -> dict | None:
-    obj, filename = media
+async def _download_media(obj) -> bytes:
     # download_as_bytearray keeps the file URL containing the bot token out of Max.
     tg_file = await obj.get_file()
-    data = bytes(await tg_file.download_as_bytearray())
-    if client.ready_session is not session:
-        return None
-    if require_ready:
-        return await client.upload_file(data, filename, require_ready=True)
-    return await client.upload_file(data, filename)
+    return bytes(await tg_file.download_as_bytearray())
 
 
 def build_tg_app(token: str, max_client: MaxClient, allowed_chat_id: str,
