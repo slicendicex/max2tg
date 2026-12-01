@@ -1,6 +1,7 @@
 """Tests for app/max_client.py — OpCode enum and _parse_message."""
 
 import asyncio
+import gzip
 import logging
 import math
 import struct
@@ -1080,6 +1081,61 @@ async def test_upload_photo_matches_the_slot_photo_id(query, photos, expected, p
 
     assert result == ({"_type": "PHOTO", "photoToken": expected} if expected is not None else None)
     assert client._session.post.call_count == posts
+
+
+@pytest.mark.parametrize("shared_session", [False, True])
+async def test_attachment_http_uses_supported_response_encodings(monkeypatch, shared_session):
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    # Model an aiohttp installation without optional Brotli or Zstandard support.
+    monkeypatch.setitem(aiohttp.ClientRequest.DEFAULT_HEADERS, "Accept-Encoding", "gzip, deflate")
+    client = _make_client()
+    client._ws = Mock(closed=False)
+    client._my_id = 1
+    requests = []
+
+    async def attachment(request):
+        encodings = {value.strip() for value in request.headers.get("Accept-Encoding", "").split(",")}
+        requests.append((request.method, request.path, encodings, request.headers.get("Origin")))
+        if encodings - {"gzip", "deflate"} or "gzip" not in encodings:
+            return web.Response(status=406)
+
+        if request.path == "/photo":
+            body = b'{"photos":{"42":{"token":"fixture-photo-token"}}}'
+            content_type = "application/json"
+        else:
+            body = b"fixture-attachment"
+            content_type = "application/octet-stream"
+        return web.Response(body=gzip.compress(body), content_type=content_type,
+                            headers={"Content-Encoding": "gzip"})
+
+    app = web.Application()
+    app.router.add_post("/photo", attachment)
+    app.router.add_post("/file", attachment)
+    app.router.add_get("/download", attachment)
+
+    async with TestServer(app) as server, aiohttp.ClientSession(headers=_BROWSER_HEADERS) as session:
+        if shared_session:
+            client._session = session
+        client.cmd = AsyncMock(return_value={"url": str(server.make_url("/photo?photos=42"))})
+        photo = await client.upload_photo(b"fixture-photo")
+        file_uploaded = await client._post_file(str(server.make_url("/file")), b"fixture-file", "a.txt")
+        download_url = str(server.make_url("/download"))
+        download = await client.download_file(download_url)
+        download_no_origin = await client.download_file(download_url, omit_origin=True)
+
+    encodings = {"gzip", "deflate"}
+    origin = "https://web.max.ru"
+    assert requests == [
+        ("POST", "/photo", encodings, origin),
+        ("POST", "/file", encodings, origin),
+        ("GET", "/download", encodings, origin),
+        ("GET", "/download", encodings, None),
+    ]
+    assert photo == {"_type": "PHOTO", "photoToken": "fixture-photo-token"}
+    assert file_uploaded is True
+    assert download == download_no_origin == b"fixture-attachment"
 
 
 async def test_photo_http_exception_logs_safe_encoding_detail(caplog):
