@@ -224,6 +224,23 @@ def _chat_ids(chats: list) -> list[int]:
     ]
 
 
+def _invalid_chat_id_reasons(chats: list) -> Counter:
+    reasons: Counter = Counter()
+    for chat in chats:
+        if not isinstance(chat, dict):
+            continue
+        value = chat.get("id")
+        if normalize_max_id(value) is not None:
+            continue
+        kind = _snapshot_field_type(chat, "id")
+        if kind == "integer":
+            kind = "zero_integer" if value == 0 else "integer_outside_signed_64_bit"
+        elif kind == "string":
+            kind = "rejected_decimal_string" if re.fullmatch(r"-?[0-9]+", value) else "non_decimal_string"
+        reasons[kind] += 1
+    return reasons
+
+
 def _chats_list_summary(payload: dict, requested_marker: int, snapshot_ids: set[int] | None) -> dict:
     summary = _chat_payload_summary(payload)
     marker = payload.get("marker")
@@ -248,6 +265,7 @@ def _chats_list_summary(payload: dict, requested_marker: int, snapshot_ids: set[
     summary["unique_chat_count"] = len(unique_ids)
     summary["duplicate_chat_count"] = len(chat_ids) - len(unique_ids)
     summary["invalid_chat_id_count"] = len(chats) - summary["malformed_chat_count"] - len(chat_ids)
+    summary["invalid_chat_id_reasons"] = _invalid_chat_id_reasons(chats)
     summary["snapshot_overlap_count"] = len(unique_ids & snapshot_ids) if snapshot_ids is not None else None
     return summary
 
@@ -412,6 +430,13 @@ class MaxTokenRejectedError(MaxAuthorizationError):
     """A LOGIN error code explicitly rejected the configured token."""
 
 
+@dataclass(frozen=True)
+class ChatPickerSnapshot:
+    own_id: int | None
+    chats: tuple[dict, ...]
+    marker: int | None
+
+
 class MaxClient:
     WS_URL = "wss://api.oneme.ru/websocket"
     HEARTBEAT_SEC = 30
@@ -432,6 +457,7 @@ class MaxClient:
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._seq = 0
         self._my_id = None
+        self.chat_picker_snapshot: ChatPickerSnapshot | None = None
         self._on_ready_cb = None
         self._on_message_cb = None
         self._callback_tasks: set[asyncio.Task] = set()
@@ -664,13 +690,21 @@ class MaxClient:
         if type(my_id) not in (int, str) or not my_id:
             raise MaxLoginError("MAX LOGIN: response is missing the account ID")
         self._my_id = my_id
+        marker = payload.get("chatMarker")
+        if type(marker) is not int or not 0 < marker < (1 << 63):
+            marker = None
+        chats = payload.get("chats")
+        self.chat_picker_snapshot = ChatPickerSnapshot(
+            normalize_max_id(my_id),
+            tuple({key: chat[key] for key in _SNAPSHOT_CHAT_FIELDS if key in chat}
+                  for chat in chats if isinstance(chat, dict)) if isinstance(chats, list) else (),
+            marker,
+        )
         log.info("Authorized!", extra={"diagnostic_event": "max-authorized"})
         auth_snapshot_log.info("MAX AUTH_SNAPSHOT: %s", json.dumps(_chat_payload_summary(payload), sort_keys=True))
         if self._chats_list_diagnostic_pending:
             self._chats_list_diagnostic_pending = False
-            marker = payload.get("chatMarker")
-            if type(marker) is int and 0 < marker < (1 << 63):
-                chats = payload.get("chats")
+            if marker is not None:
                 snapshot_ids = set(_chat_ids(chats)) if isinstance(chats, list) else None
                 self._start_callback(self._diagnose_chats_list(marker, snapshot_ids))
             else:
@@ -692,9 +726,17 @@ class MaxClient:
         summary["outcome"] = outcome
         chats_list_log.info("MAX CHATS_LIST: %s", json.dumps(summary, sort_keys=True))
 
+    async def fetch_chats_page(self, marker: int) -> dict:
+        response = await self.cmd(OpCode.CHATS_LIST, {"marker": marker, "count": 10})
+        chats = response.get("chats")
+        if isinstance(chats, list) and (reasons := _invalid_chat_id_reasons(chats)):
+            chats_list_log.info("MAX CHATS_LIST invalid chat IDs: %s", json.dumps(reasons, sort_keys=True))
+        return response
+
     async def _end_connection(self) -> None:
         self._ws = None
         self._my_id = None
+        self.chat_picker_snapshot = None
         tasks = list(self._callback_tasks)
         if self._heartbeat_task is not None:
             tasks.append(self._heartbeat_task)

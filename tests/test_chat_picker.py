@@ -1,0 +1,296 @@
+import asyncio
+import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from telegram import ForceReply, Message
+
+from app import tg_handler
+from app.chat_directory import ChatDirectory
+from app.max_client import ChatPickerSnapshot, MaxClient, OpCode
+
+
+def _chat(chat_id, title=None, *, kind="DIALOG", status="ACTIVE", participants=None):
+    return {"id": chat_id, "title": title, "type": kind, "status": status, "participants": participants}
+
+
+def _client(chats=(), marker=100):
+    return SimpleNamespace(
+        ready_session=object(), chat_picker_snapshot=ChatPickerSnapshot(900, tuple(chats), marker),
+        cmd=AsyncMock(return_value={}), fetch_chats_page=AsyncMock(), send_message=AsyncMock(return_value={"ok": True}),
+        upload_file=AsyncMock(return_value={"_type": "FILE", "fileId": 1}),
+        upload_photo=AsyncMock(side_effect=[{"_type": "PHOTO", "photoId": 1}, {"_type": "PHOTO", "photoId": 2}]),
+    )
+
+
+def _context(client):
+    return SimpleNamespace(user_data={}, bot_data={"allowed_chat_id": -100, "max_client": client})
+
+
+def _message(message_id, *, target=None, album=None, photo=None, user_id=42, chat_id=-100):
+    msg = MagicMock(spec=Message)
+    msg.message_id = message_id
+    msg.chat_id = chat_id
+    msg.chat = SimpleNamespace(type="group")
+    msg.from_user = SimpleNamespace(id=user_id, full_name="Test User")
+    msg.reply_to_message = None if target is None else SimpleNamespace(message_id=target)
+    msg.media_group_id = album
+    msg.photo = (photo,) if photo is not None else ()
+    msg.caption = None
+    msg.text = "Test message"
+    return msg
+
+
+def _update(message, query=None, *, user_id=42):
+    return SimpleNamespace(
+        message=message if query is None else None, callback_query=query,
+        effective_user=SimpleNamespace(id=user_id, full_name="Test User"),
+        effective_chat=SimpleNamespace(id=message.chat_id), update_id=message.message_id + 100,
+    )
+
+
+async def _open(context):
+    command = _message(10)
+    listing = _message(11)
+    command.reply_text.return_value = listing
+    await tg_handler._on_chats(_update(command), context)
+    return listing, command.reply_text.await_args.kwargs["reply_markup"]
+
+
+def _data(markup, label):
+    return next(button.callback_data for row in markup.inline_keyboard for button in row if button.text == label)
+
+
+async def _click(context, message, data, *, user_id=42):
+    query = SimpleNamespace(
+        data=data, message=message, answer=AsyncMock(), edit_message_text=AsyncMock(),
+        edit_message_reply_markup=AsyncMock(),
+    )
+    await tg_handler._on_chat_picker_button(_update(message, query, user_id=user_id), context)
+    return query
+
+
+async def _select(context):
+    listing, markup = await _open(context)
+    prompt = _message(12)
+    listing.reply_text.return_value = prompt
+    await _click(context, listing, _data(markup, "Диалог · Other"))
+    assert isinstance(listing.reply_text.await_args.kwargs["reply_markup"], ForceReply)
+    return prompt
+
+
+async def test_directory_filters_and_labels_only_existing_writable_conversations():
+    client = _client([
+        _chat(-10, "Team", kind="GROUP_CHAT"), _chat(11, participants={"900": 0, "901": 0}),
+        _chat(12, "Channel", kind="CHANNEL"), _chat(13, "Former", kind="CHAT", status="LEFT"),
+        _chat(14, "Unknown", status=None), _chat(0, "Invalid"),
+        _chat(15, participants={"901": 0, "902": 0}),
+    ])
+    client.cmd.return_value = {"contacts": [{"id": 901, "names": [{"firstName": "Existing", "lastName": "Peer"}]}]}
+    directory = ChatDirectory(client, client.ready_session, client.chat_picker_snapshot)
+
+    assert await directory.page(0) == [(-10, "Группа · Team"), (11, "Диалог · Existing Peer"), (15, "Диалог №3")]
+    client.cmd.assert_awaited_once_with(OpCode.CONTACT_GET, {"contactIds": [901]}, timeout=3)
+    assert client.chat_picker_snapshot.chats[1]["title"] is None
+
+
+async def test_directory_deduplicates_and_stops_when_server_repeats_earlier_marker():
+    client = _client([_chat(1, "Initial")])
+    client.fetch_chats_page.side_effect = [
+        {"chats": [_chat("1", "Duplicate"), _chat(2, "Second")], "marker": 200},
+        {"chats": [_chat(3, "Third")], "marker": 100},
+    ]
+    directory = ChatDirectory(client, client.ready_session, client.chat_picker_snapshot)
+
+    await directory.load_more()
+    assert "часть" in await directory.load_more()
+    await directory.load_more()
+
+    assert [call.args for call in client.fetch_chats_page.await_args_list] == [(100,), (200,)]
+    assert list(directory.recipients) == [1, 2, 3]
+    assert directory.recipients[1].title == "Initial"
+    assert len(client.chat_picker_snapshot.chats) == 1
+
+
+async def test_picker_paginates_on_demand_and_refresh_reloads_from_snapshot():
+    client = _client([_chat(i, str(i)) for i in range(1, 9)])
+    client.fetch_chats_page.side_effect = [
+        {"chats": [_chat(20, "Older")], "marker": 0},
+        {"chats": [_chat(21, "Refreshed")], "marker": 0},
+    ]
+    context = _context(client)
+    listing, first = await _open(context)
+    client.fetch_chats_page.assert_not_awaited()
+
+    next_button = await _click(context, listing, _data(first, "Дальше"))
+    second = next_button.edit_message_text.await_args.kwargs["reply_markup"]
+    assert _data(second, "Диалог · Older")
+    stale = await _click(context, listing, _data(first, "Диалог · 1"))
+    assert "устарел" in stale.answer.await_args.args[0]
+    previous = await _click(context, listing, _data(second, "Назад"))
+    first = previous.edit_message_text.await_args.kwargs["reply_markup"]
+    refreshed = await _click(context, listing, _data(first, "Обновить"))
+    first = refreshed.edit_message_text.await_args.kwargs["reply_markup"]
+    next_button = await _click(context, listing, _data(first, "Дальше"))
+    assert _data(next_button.edit_message_text.await_args.kwargs["reply_markup"], "Диалог · Refreshed")
+    assert [call.args for call in client.fetch_chats_page.await_args_list] == [(100,), (100,)]
+
+
+async def test_empty_filtered_page_can_continue_and_failed_page_is_retryable():
+    client = _client()
+    client.fetch_chats_page.side_effect = [
+        {}, {"chats": [_chat(1, "Hidden", kind="CHANNEL")], "marker": 200},
+        {"chats": [_chat(2, "Available")], "marker": 0},
+    ]
+    context = _context(client)
+    listing, markup = await _open(context)
+    failed = await _click(context, listing, _data(markup, "Дальше"))
+    assert "Не удалось" in failed.edit_message_text.await_args.args[0]
+    filtered = await _click(context, listing, _data(failed.edit_message_text.await_args.kwargs["reply_markup"], "Дальше"))
+    available = await _click(context, listing, _data(filtered.edit_message_text.await_args.kwargs["reply_markup"], "Дальше"))
+    assert _data(available.edit_message_text.await_args.kwargs["reply_markup"], "Диалог · Available")
+    assert [call.args for call in client.fetch_chats_page.await_args_list] == [(100,), (100,), (200,)]
+
+
+async def test_picker_fills_partial_visible_page_before_advancing():
+    client = _client([_chat(i, str(i)) for i in range(1, 7)])
+    client.fetch_chats_page.return_value = {"chats": [_chat(i, str(i)) for i in range(7, 10)], "marker": 0}
+    context = _context(client)
+    listing, first = await _open(context)
+    filled = await _click(context, listing, _data(first, "Дальше"))
+    markup = filled.edit_message_text.await_args.kwargs["reply_markup"]
+    assert _data(markup, "Диалог · 7")
+    assert _data(markup, "Диалог · 8")
+    advanced = await _click(context, listing, _data(markup, "Дальше"))
+    assert _data(advanced.edit_message_text.await_args.kwargs["reply_markup"], "Диалог · 9")
+    client.fetch_chats_page.assert_awaited_once_with(100)
+
+
+def test_picker_command_and_callbacks_are_registered():
+    application = tg_handler.build_tg_app("123:test", _client(), "-100")
+    handlers = application.handlers[0]
+    assert any("chats" in getattr(handler, "commands", ()) and handler.callback is tg_handler._on_chats
+               for handler in handlers)
+    assert any(handler.callback is tg_handler._on_chat_picker_button and handler.pattern.match("chats:" + "a" * 16 + ":pick0")
+               for handler in handlers)
+
+
+async def test_picker_rejects_other_users_chats_messages_and_old_sessions():
+    client = _client([_chat(23, "Other")])
+    context = _context(client)
+    listing, markup = await _open(context)
+    data = _data(markup, "Диалог · Other")
+    for message, user_id in [(listing, 43), (_message(11, chat_id=-101), 42), (_message(99), 42)]:
+        query = await _click(context, message, data, user_id=user_id)
+        assert "устарел" in query.answer.await_args.args[0]
+        message.reply_text.assert_not_awaited()
+    client.ready_session = object()
+    result = await _click(context, listing, data)
+    assert "устарел" in result.answer.await_args.args[0]
+    listing.reply_text.assert_not_awaited()
+
+
+async def test_picker_refuses_results_that_arrive_after_reconnect():
+    client = _client()
+    context = _context(client)
+    listing, markup = await _open(context)
+
+    async def reconnect(_):
+        client.ready_session = object()
+        return {"chats": [_chat(1, "Wrong session")], "marker": 0}
+
+    client.fetch_chats_page.side_effect = reconnect
+    query = await _click(context, listing, _data(markup, "Дальше"))
+    assert query.edit_message_text.await_args.args == (tg_handler._PICKER_EXPIRED,)
+    assert tg_handler.PENDING_REPLY_KEY not in context.user_data
+
+
+async def test_picker_text_sends_once_and_only_as_reply_to_prompt():
+    client = _client([_chat(23, "Other")])
+    context = _context(client)
+    prompt = await _select(context)
+    for message in (_message(13), _message(14, target=999), _message(15, target=prompt.message_id, user_id=41)):
+        await tg_handler._on_text_reply(_update(message), context)
+    client.send_message.assert_not_awaited()
+
+    reply = _update(_message(16, target=prompt.message_id))
+    await tg_handler._on_text_reply(reply, context)
+    await tg_handler._on_text_reply(reply, context)
+    client.send_message.assert_awaited_once()
+    assert client.send_message.await_args.args[0] == 23
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_picker_target_cannot_send_after_reconnect_or_cancel(cancel):
+    client = _client([_chat(23, "Other")])
+    context = _context(client)
+    prompt = await _select(context)
+    if cancel:
+        await tg_handler._on_cancel(_update(_message(13)), context)
+    else:
+        client.ready_session = object()
+    await tg_handler._on_text_reply(_update(_message(14, target=prompt.message_id)), context)
+    client.send_message.assert_not_awaited()
+    assert tg_handler.PENDING_REPLY_KEY not in context.user_data
+
+
+@pytest.mark.parametrize("album", [None, "album"])
+async def test_picker_media_and_album_use_the_existing_one_time_path(album, monkeypatch):
+    client = _client([_chat(23, "Other")])
+    context = _context(client)
+    prompt = await _select(context)
+    monkeypatch.setattr(tg_handler, "_download_media", AsyncMock(return_value=b"photo"))
+    monkeypatch.setattr(tg_handler, "_ALBUM_MAX_ITEMS", 2)
+    first = _message(13, target=prompt.message_id, album=album, photo=object())
+    await tg_handler._on_media_reply(_update(first), context)
+    if album:
+        groups = context.bot_data[tg_handler._MEDIA_GROUPS_KEY]
+        task = next(iter(groups.active.values())).task
+        second = _message(14, album=album, photo=object())
+        await tg_handler._on_media_reply(_update(second), context)
+        await asyncio.wait_for(task, timeout=1)
+        assert client.upload_photo.await_count == 2
+        assert len(client.send_message.await_args.kwargs["attaches"]) == 2
+    else:
+        client.upload_file.assert_awaited_once()
+    client.send_message.assert_awaited_once()
+    assert client.send_message.await_args.args[0] == 23
+    assert tg_handler.PENDING_REPLY_KEY not in context.user_data
+
+
+async def test_cancel_revokes_unselected_menu():
+    client = _client([_chat(23, "Other")])
+    context = _context(client)
+    listing, markup = await _open(context)
+    await tg_handler._on_cancel(_update(_message(13)), context)
+    query = await _click(context, listing, _data(markup, "Диалог · Other"))
+    assert "устарел" in query.answer.await_args.args[0]
+    listing.reply_text.assert_not_awaited()
+
+
+async def test_page_rpc_logs_invalid_id_shape_without_values(caplog):
+    client = MaxClient("token", "device")
+    invalid_value = 1 << 64
+    payload = {"chats": [_chat(0), _chat(invalid_value), _chat(None), _chat("private-invalid"), _chat(-9)]}
+    client.cmd = AsyncMock(return_value=payload)
+    with caplog.at_level(logging.INFO, logger="app.max_client.chats_list"):
+        assert await client.fetch_chats_page(100) is payload
+    client.cmd.assert_awaited_once_with(OpCode.CHATS_LIST, {"marker": 100, "count": 10})
+    assert '"integer_outside_signed_64_bit": 1' in caplog.text
+    assert '"zero_integer": 1' in caplog.text
+    assert '"non_decimal_string": 1' in caplog.text
+    assert str(invalid_value) not in caplog.text
+    assert "private-invalid" not in caplog.text
+
+
+async def test_login_seeds_picker_with_only_chat_metadata_and_discards_it_on_disconnect():
+    client = MaxClient("token", "device")
+    chat = {**_chat(-42, "Team", kind="CHAT"), "lastMessage": {"text": "private-message"}}
+    client._accept_snapshot({"profile": {"contact": {"id": 9}}, "chatMarker": 100, "chats": [chat]})
+    snapshot = client.chat_picker_snapshot
+    assert snapshot.own_id == 9 and snapshot.marker == 100
+    assert snapshot.chats == (_chat(-42, "Team", kind="CHAT"),)
+    assert chat["lastMessage"] == {"text": "private-message"}
+    await client._end_connection()
+    assert client.chat_picker_snapshot is None
