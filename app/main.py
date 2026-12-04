@@ -12,7 +12,7 @@ from telegram.error import BadRequest, NetworkError
 
 from app.config import load_settings
 from app.max_auth import AUTH_REQUIRED_EXIT_CODE, is_rejected, remember_rejected
-from app.max_client import MaxAuthorizationError, MaxLoginError, MaxTokenRejectedError
+from app.max_client import MaxAuthorizationError, MaxLoginError, MaxTokenRejectedError, auth_snapshot_log
 from app.max_listener import create_max_client
 from app.process_lock import acquire
 from app.tg_handler import build_tg_app, stop_media_groups
@@ -39,6 +39,22 @@ class PrivateDiagnostics(logging.Handler):
         event = getattr(record, "diagnostic_event", None)
         if isinstance(event, str) and event in _PRIVATE_EVENTS:
             print(f"diagnostic {event}", flush=True)
+
+
+def _private_log_handlers(log_dir: str) -> list[logging.Handler]:
+    handlers: list[logging.Handler] = [PrivateDiagnostics()]
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+    except OSError:
+        return handlers
+    snapshot_handler = RotatingFileHandler(
+        os.path.join(log_dir, "max-auth-snapshot.log"),
+        maxBytes=1024 * 1024, backupCount=2, encoding="utf-8", delay=True,
+    )
+    snapshot_handler.addFilter(lambda record: record.name == auth_snapshot_log.name)
+    snapshot_handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    handlers.append(snapshot_handler)
+    return handlers
 
 
 def _log_polling_error(error: Exception) -> None:
@@ -88,8 +104,9 @@ async def main() -> int:
 
     settings = load_settings()
 
+    log_dir = os.environ.get("LOG_DIR", "logs")
     if os.environ.get("MAX2TG_PRIVATE_LOGS") == "1":
-        logging.basicConfig(level=logging.INFO, handlers=[PrivateDiagnostics()], force=True)
+        logging.basicConfig(level=logging.INFO, handlers=_private_log_handlers(log_dir), force=True)
     else:
         level = logging.DEBUG if settings.debug else logging.INFO
         fmt = logging.Formatter("%(asctime)s [%(name)s] %(levelname)s: %(message)s")
@@ -97,7 +114,6 @@ async def main() -> int:
         console_handler = logging.StreamHandler()
         console_handler.setFormatter(fmt)
 
-        log_dir = os.environ.get("LOG_DIR", "logs")
         os.makedirs(log_dir, exist_ok=True)
         file_handler = RotatingFileHandler(
             filename=os.path.join(log_dir, "max2tg.log"),

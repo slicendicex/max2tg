@@ -7,6 +7,7 @@ import random
 import re
 import struct
 import time
+from collections import Counter
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -20,6 +21,17 @@ import msgpack
 from aiohttp_socks import ProxyConnector
 
 log = logging.getLogger(__name__)
+auth_snapshot_log = log.getChild("auth_snapshot")
+
+_SNAPSHOT_MARKERS = ("chatMarker", "marker", "nextMarker")
+_SNAPSHOT_FIELDS = (*_SNAPSHOT_MARKERS, "hasMore", "chatsSync", "chatsCount")
+_SNAPSHOT_CHAT_FIELDS = ("id", "type", "status", "title", "participants")
+_SNAPSHOT_CHAT_TYPES = frozenset({"DIALOG", "CHAT", "GROUP_CHAT", "CHANNEL", "UNKNOWN"})
+_SNAPSHOT_CHAT_STATUSES = frozenset({"ACTIVE", "LEFT", "REMOVING", "REMOVED", "CLOSED", "HIDDEN"})
+_SNAPSHOT_VALUE_TYPES = {
+    type(None): "null", bool: "boolean", int: "integer", float: "float",
+    str: "string", dict: "map", list: "array", bytes: "binary", msgpack.ExtType: "extension",
+}
 
 DEBUG_DIR = "debug"
 APP_VERSION = "26.11.9"
@@ -155,6 +167,53 @@ def _json_default(value: Any) -> str:
     if isinstance(value, (bytes, bytearray, memoryview)):
         return f"<{len(value)} bytes>"
     return f"<{type(value).__name__}>"
+
+
+def _snapshot_field_type(record: dict, field: str) -> str:
+    if field not in record:
+        return "missing"
+    return _SNAPSHOT_VALUE_TYPES.get(type(record[field]), "other")
+
+
+def _snapshot_enum(record: dict, field: str, known_values: frozenset[str]) -> str:
+    value_type = _snapshot_field_type(record, field)
+    if value_type == "string":
+        value = record[field]
+        return value if value in known_values else "unknown"
+    return value_type
+
+
+def _auth_snapshot_summary(payload: dict) -> dict:
+    """Summarize only fixed fields, known enums and counts from a LOGIN response."""
+    pagination = {field: {"type": _snapshot_field_type(payload, field)} for field in _SNAPSHOT_FIELDS}
+    for field in _SNAPSHOT_MARKERS:
+        if pagination[field]["type"] == "integer":
+            marker = payload[field]
+            pagination[field]["sign"] = "positive" if marker > 0 else "negative" if marker < 0 else "zero"
+
+    chats_type = _snapshot_field_type(payload, "chats")
+    chats = payload["chats"] if chats_type == "array" else []
+    field_types = {field: Counter() for field in _SNAPSHOT_CHAT_FIELDS}
+    type_status_counts: dict[str, Counter] = {}
+    malformed_chats = 0
+    for chat in chats:
+        if not isinstance(chat, dict):
+            malformed_chats += 1
+            continue
+        for field, counts in field_types.items():
+            counts[_snapshot_field_type(chat, field)] += 1
+        chat_type = _snapshot_enum(chat, "type", _SNAPSHOT_CHAT_TYPES)
+        status = _snapshot_enum(chat, "status", _SNAPSHOT_CHAT_STATUSES)
+        type_status_counts.setdefault(chat_type, Counter())[status] += 1
+
+    return {
+        "pagination": pagination,
+        "chats_type": chats_type,
+        "chat_count": len(chats) if chats_type == "array" else None,
+        "malformed_chat_count": malformed_chats,
+        "chat_field_types": field_types,
+        "chat_type_status_counts": type_status_counts,
+    }
 
 
 def _log_task_exception(task: "asyncio.Task") -> None:
@@ -558,7 +617,8 @@ class MaxClient:
         if type(my_id) not in (int, str) or not my_id:
             raise MaxLoginError("MAX LOGIN: response is missing the account ID")
         self._my_id = my_id
-        log.info("Authorized! my_id=%s", my_id, extra={"diagnostic_event": "max-authorized"})
+        log.info("Authorized!", extra={"diagnostic_event": "max-authorized"})
+        auth_snapshot_log.info("MAX AUTH_SNAPSHOT: %s", json.dumps(_auth_snapshot_summary(payload), sort_keys=True))
         if self.debug:
             self._dump_json("snapshot.json", payload)
         if self._on_ready_cb:

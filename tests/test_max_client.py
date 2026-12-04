@@ -2,6 +2,7 @@
 
 import asyncio
 import gzip
+import json
 import logging
 import math
 import struct
@@ -286,6 +287,86 @@ class TestBinaryPayloadLogging:
         assert received == [payload]
 
 
+def test_auth_snapshot_logs_pagination_and_chat_metadata_without_values(caplog):
+    client = _make_client()
+    payload = {
+        "profile": {"contact": {"id": "private-account", "name": "private-name"}},
+        "token": "private-token",
+        "chatMarker": 123456789,
+        "marker": -987654321,
+        "nextMarker": 0,
+        "hasMore": True,
+        "chatsSync": "private-sync-value",
+        "chatsCount": 10,
+        "private-field-name": "private-field-value",
+        "chats": [
+            {"id": 123123123, "type": "DIALOG", "status": "ACTIVE",
+             "participants": {"private-peer": 1}, "lastMessage": {"text": "private-message"}},
+            {"id": "private-chat-id", "type": "GROUP_CHAT", "status": "ACTIVE", "title": "private-title"},
+            {"type": "CHANNEL", "status": "LEFT", "participants": []},
+            {"type": "private-chat-type", "status": "private-status", "title": None},
+            {"status": 9},
+            "private-malformed-chat",
+        ],
+    }
+    with caplog.at_level(logging.INFO, logger="app.max_client"), patch.object(client, "_dump_json") as dump:
+        client._accept_snapshot(payload)
+
+    dump.assert_not_called()
+    assert "private-" not in caplog.text
+    for value in ("123456789", "987654321", "123123123"):
+        assert value not in caplog.text
+    entries = [record.getMessage() for record in caplog.records if record.name == "app.max_client.auth_snapshot"]
+    assert len(entries) == 1
+    assert json.loads(entries[0].removeprefix("MAX AUTH_SNAPSHOT: ")) == {
+        "pagination": {
+            "chatMarker": {"type": "integer", "sign": "positive"},
+            "marker": {"type": "integer", "sign": "negative"},
+            "nextMarker": {"type": "integer", "sign": "zero"},
+            "hasMore": {"type": "boolean"},
+            "chatsSync": {"type": "string"},
+            "chatsCount": {"type": "integer"},
+        },
+        "chats_type": "array",
+        "chat_count": 6,
+        "malformed_chat_count": 1,
+        "chat_field_types": {
+            "id": {"integer": 1, "string": 1, "missing": 3},
+            "type": {"string": 4, "missing": 1},
+            "status": {"string": 4, "integer": 1},
+            "title": {"string": 1, "null": 1, "missing": 3},
+            "participants": {"map": 1, "array": 1, "missing": 3},
+        },
+        "chat_type_status_counts": {
+            "DIALOG": {"ACTIVE": 1}, "GROUP_CHAT": {"ACTIVE": 1}, "CHANNEL": {"LEFT": 1},
+            "unknown": {"unknown": 1}, "missing": {"integer": 1},
+        },
+    }
+
+
+@pytest.mark.parametrize(("chat_fields", "chats_type", "chat_count"), [
+    ({}, "missing", None),
+    ({"chats": None}, "null", None),
+    ({"chats": {"private-key": "private-value"}}, "map", None),
+    ({"chats": []}, "array", 0),
+])
+def test_auth_snapshot_distinguishes_empty_chat_list_from_unavailable_count(
+    caplog, chat_fields, chats_type, chat_count,
+):
+    client = _make_client()
+    with caplog.at_level(logging.INFO, logger="app.max_client.auth_snapshot"):
+        client._accept_snapshot({
+            "profile": {"contact": {"id": 9}}, "chatMarker": None, "marker": False, **chat_fields,
+        })
+
+    summary = json.loads(caplog.records[0].getMessage().removeprefix("MAX AUTH_SNAPSHOT: "))
+    assert summary["chats_type"] == chats_type
+    assert summary["chat_count"] == chat_count
+    assert summary["pagination"]["chatMarker"] == {"type": "null"}
+    assert summary["pagination"]["marker"] == {"type": "boolean"}
+    assert summary["pagination"]["nextMarker"] == {"type": "missing"}
+
+
 class TestHelloPayload:
     """Handshake packet must look like the web client's own hello."""
 
@@ -419,15 +500,19 @@ async def test_handshake_error_stops_before_sending_login():
     assert ws.closed
 
 
-async def test_empty_login_snapshot_does_not_make_client_ready():
+async def test_empty_login_snapshot_does_not_make_client_ready(caplog):
     client = _make_client()
     ready = client.on_ready(AsyncMock())
     ws = _FakeWebSocket([_reply(OpCode.HANDSHAKE, 0), _reply(OpCode.AUTH_SNAPSHOT, 1)])
-    with patch("app.max_client.aiohttp.ClientSession", return_value=_FakeClientSession(ws)):
+    with (
+        patch("app.max_client.aiohttp.ClientSession", return_value=_FakeClientSession(ws)),
+        caplog.at_level(logging.INFO, logger="app.max_client"),
+    ):
         with pytest.raises(MaxLoginError, match="missing the account ID"):
             await client.run()
     ready.assert_not_called()
     assert ws.closed and client.ready_session is None
+    assert not any(record.name == "app.max_client.auth_snapshot" for record in caplog.records)
 
 
 async def test_login_timeout_ignores_unmatched_and_duplicate_responses():

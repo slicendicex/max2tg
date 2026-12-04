@@ -10,7 +10,7 @@ from app import main as entrypoint
 from app.config import Settings
 from app.main import _log_polling_error
 from app.max_auth import AUTH_REQUIRED_EXIT_CODE, is_rejected
-from app.max_client import MaxAuthorizationError, MaxLoginError, MaxTokenRejectedError
+from app.max_client import MaxAuthorizationError, MaxClient, MaxLoginError, MaxTokenRejectedError
 
 
 def _records(caplog, level):
@@ -131,3 +131,32 @@ def test_private_diagnostics_do_not_render_message_arguments_or_exception(capsys
     logger.error("unlisted-sensitive-value")
     logger.error("message", extra={"diagnostic_event": "unknown-sensitive-value"})
     assert capsys.readouterr().out == "diagnostic telegram-send-failed\n"
+
+
+def test_private_logging_saves_only_sanitized_auth_snapshot(tmp_path, capsys, caplog):
+    root = logging.getLogger()
+    handlers = entrypoint._private_log_handlers(str(tmp_path))
+    for handler in handlers:
+        root.addHandler(handler)
+    try:
+        assert not list(tmp_path.iterdir())
+        with caplog.at_level(logging.INFO):
+            entrypoint.log.warning("private-unrelated-log")
+            MaxClient(token="private-token", device_id="device")._accept_snapshot({
+                "profile": {"contact": {"id": "private-account"}},
+                "chatMarker": 123456789,
+                "chats": [{"type": "CHAT", "status": "ACTIVE", "title": "private-title"}],
+            })
+    finally:
+        for handler in handlers:
+            root.removeHandler(handler)
+            handler.close()
+
+    lines = (tmp_path / "max-auth-snapshot.log").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert 'MAX AUTH_SNAPSHOT:' in lines[0]
+    assert '"chat_count": 1' in lines[0]
+    assert '"CHAT": {"ACTIVE": 1}' in lines[0]
+    assert "private-" not in lines[0]
+    assert "123456789" not in lines[0]
+    assert capsys.readouterr().out == "diagnostic max-authorized\n"
