@@ -29,7 +29,7 @@ _ALLOWED_CHAT_ID_KEY = "allowed_chat_id"
 _MEDIA_GROUPS_KEY = "tg_media_groups"
 _PENDING_REPLY_CHAT_KEY = "pending_reply_telegram_chat_id"
 _PENDING_REPLY_UPDATE_KEY = "pending_reply_telegram_update_id"
-_PICKER_REPLY_KEY = "pending_chat_picker_reply"
+_REPLY_ANCHOR_KEY = "pending_reply_anchor"
 _PICKER_KEY = "chat_picker_menu"
 _PICKER_TTL = 300
 _PICKER_EXPIRED = "Этот список устарел. Откройте /chats ещё раз."
@@ -56,12 +56,12 @@ class _ChatPicker:
     choices: list[tuple[int, str]] = field(default_factory=list)
 
 
-@dataclass(frozen=True)
-class _PickerReply:
-    directory_session: object
+@dataclass
+class _ReplyAnchor:
+    session: object | None
     owner_id: int
-    message_id: int
-    expires_at: float
+    message_ids: set[int]
+    expires_at: float | None = None
 
 
 @dataclass
@@ -140,30 +140,32 @@ async def stop_media_groups(app: Application) -> None:
 def _take_reply(user_data) -> tuple[int | str | None, str | None]:
     user_data.pop(_PENDING_REPLY_CHAT_KEY, None)
     user_data.pop(_PENDING_REPLY_UPDATE_KEY, None)
-    user_data.pop(_PICKER_REPLY_KEY, None)
+    user_data.pop(_REPLY_ANCHOR_KEY, None)
     return user_data.pop(PENDING_REPLY_KEY, None), user_data.pop(PENDING_REPLY_LABEL_KEY, None)
 
 
-def _set_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, target: int | str, label: str) -> None:
+def _set_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, target: int | str, label: str,
+               anchor: _ReplyAnchor) -> None:
     user_data = context.user_data
-    user_data.pop(_PICKER_REPLY_KEY, None)
+    user_data[_REPLY_ANCHOR_KEY] = anchor
     user_data[PENDING_REPLY_KEY] = target
     user_data[PENDING_REPLY_LABEL_KEY] = label
     user_data[_PENDING_REPLY_CHAT_KEY] = update.effective_chat.id
     user_data[_PENDING_REPLY_UPDATE_KEY] = update.update_id
 
 
-def _matches_picker_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    pending = context.user_data.get(_PICKER_REPLY_KEY)
+def _matches_reply_anchor(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    pending = context.user_data.get(_REPLY_ANCHOR_KEY)
     if pending is None:
         return True
     client = context.bot_data.get("max_client")
-    if client is None or client.ready_session is not pending.directory_session or time.monotonic() >= pending.expires_at:
+    if ((pending.session is not None and (client is None or client.ready_session is not pending.session))
+            or (pending.expires_at is not None and time.monotonic() >= pending.expires_at)):
         _take_reply(context.user_data)
         return False
     message = update.message
     return (message is not None and message.reply_to_message is not None
-            and message.reply_to_message.message_id == pending.message_id
+            and message.reply_to_message.message_id in pending.message_ids
             and message.chat_id == context.user_data[_PENDING_REPLY_CHAT_KEY]
             and message.from_user is not None and message.from_user.id == pending.owner_id
             and update.update_id > context.user_data[_PENDING_REPLY_UPDATE_KEY])
@@ -203,6 +205,8 @@ async def _on_chats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message, user = update.message, update.effective_user
     if message is None or user is None or message.chat_id != context.bot_data.get(_ALLOWED_CHAT_ID_KEY):
         return
+    _take_reply(context.user_data)
+    context.user_data.pop(_PICKER_KEY, None)
     directory = _new_directory(context.bot_data.get("max_client"))
     if directory is None:
         await message.reply_text(_MAX_UNAVAILABLE, disable_notification=True)
@@ -291,9 +295,9 @@ async def _select_chat(update: Update, context: ContextTypes.DEFAULT_TYPE, menu:
     if context.user_data.get(_PICKER_KEY) is not menu or not menu.directory.is_current:
         return
     del context.user_data[_PICKER_KEY]
-    _set_reply(update, context, target, label)
-    context.user_data[_PICKER_REPLY_KEY] = _PickerReply(
-        menu.directory.session, menu.owner_id, prompt.message_id, time.monotonic() + _PICKER_TTL,
+    _set_reply(
+        update, context, target, label,
+        _ReplyAnchor(menu.directory.session, menu.owner_id, {prompt.message_id}, time.monotonic() + _PICKER_TTL),
     )
     await query.edit_message_reply_markup(reply_markup=None)
 
@@ -301,19 +305,17 @@ async def _select_chat(update: Update, context: ContextTypes.DEFAULT_TYPE, menu:
 async def _on_reply_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle inline 'Reply' button press."""
     query = update.callback_query
-
+    chat, user = update.effective_chat, update.effective_user
     allowed_chat_id = context.bot_data.get(_ALLOWED_CHAT_ID_KEY)
-    if allowed_chat_id is not None and (
-        update.effective_chat.id != allowed_chat_id
-        and update.effective_user.id != allowed_chat_id
+    if chat is None or user is None or query.message is None or (
+        allowed_chat_id is not None and chat.id != allowed_chat_id
     ):
         await query.answer()
         return
 
-    await query.answer()
-
     data = query.data or ""
     if not data.startswith("reply:"):
+        await query.answer()
         return
 
     chat_id_str = data[len("reply:"):]
@@ -325,16 +327,22 @@ async def _on_reply_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     source_text = query.message.text or query.message.caption or (query.message.poll.question if query.message.poll else "") or ""
     label = source_text.split("\n")[0] if source_text else str(max_chat_id)
     context.user_data.pop(_PICKER_KEY, None)
-    _set_reply(update, context, max_chat_id, label)
+    client = context.bot_data.get("max_client")
+    anchor = _ReplyAnchor(client.ready_session if client is not None else None, user.id, {query.message.message_id})
+    _set_reply(update, context, max_chat_id, label, anchor)
+    await query.answer()
+    if context.user_data.get(_REPLY_ANCHOR_KEY) is not anchor:
+        return
     addressee = ""
     if query.message.chat.type in (telegram.constants.ChatType.GROUP, telegram.constants.ChatType.SUPERGROUP):
         addressee = f" {html.escape(query.from_user.full_name)},"
-    await query.message.reply_text(
-        f"✏️{addressee} напишите ответ для <b>{html.escape(label)}</b> (ответом на оригинальное сообщение):\n"
+    prompt = await query.message.reply_text(
+        f"✏️{addressee} ответьте на исходное сообщение или на это приглашение для отправки в <b>{html.escape(label)}</b>.\n"
         "<i>(или /cancel для отмены)</i>",
         parse_mode="HTML",
         disable_notification=True,
     )
+    anchor.message_ids.add(prompt.message_id)
 
 
 async def _on_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -388,7 +396,7 @@ def _extract_media(message) -> tuple[object, str] | None:
 
 async def _on_text_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Forward user's text as a reply to Max."""
-    if update.message is None or not _matches_picker_reply(update, context):
+    if update.message is None or not _matches_reply_anchor(update, context):
         return
     max_chat_id, label = _take_reply(context.user_data)
     if max_chat_id is None:
@@ -419,7 +427,7 @@ async def _on_media_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if update.message.media_group_id is not None:
         await _collect_media_group(update, context)
         return
-    if not _matches_picker_reply(update, context):
+    if not _matches_reply_anchor(update, context):
         return
     max_chat_id, label = _take_reply(context.user_data)
     if max_chat_id is None:
@@ -573,7 +581,7 @@ async def _collect_media_group(update: Update, context: ContextTypes.DEFAULT_TYP
     user_data = context.user_data
     reply_chat = user_data.get(_PENDING_REPLY_CHAT_KEY, chat.id)
     selected_at = user_data.get(_PENDING_REPLY_UPDATE_KEY)
-    if (not _matches_picker_reply(update, context) or user_data.get(PENDING_REPLY_KEY) is None or reply_chat != chat.id
+    if (not _matches_reply_anchor(update, context) or user_data.get(PENDING_REPLY_KEY) is None or reply_chat != chat.id
             or (selected_at is not None and update.update_id <= selected_at)):
         groups.remember(key, {message.message_id}, warn_late=False)
         return

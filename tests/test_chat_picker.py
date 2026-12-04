@@ -80,6 +80,71 @@ async def _select(context):
     return prompt
 
 
+async def _legacy(context, source_id=30, prompt_id=31):
+    original = _message(source_id)
+    original.reply_text.return_value = _message(prompt_id)
+    query = SimpleNamespace(data="reply:77", message=original, from_user=original.from_user, answer=AsyncMock())
+    await tg_handler._on_reply_button(_update(original, query), context)
+    return original
+
+
+@pytest.mark.parametrize("available", [False, True])
+@pytest.mark.parametrize("previous", ["legacy", "picker"])
+async def test_opening_chats_revokes_any_unused_recipient_even_if_max_is_unavailable(available, previous):
+    client = _client([_chat(23, "Other")])
+    context = _context(client)
+    if previous == "legacy":
+        old_message_id = (await _legacy(context, 7, 8)).message_id
+    else:
+        old_message_id = (await _select(context)).message_id
+    if not available:
+        client.ready_session = None
+    await tg_handler._on_chats(_update(_message(40)), context)
+    for target in (None, old_message_id):
+        await tg_handler._on_text_reply(_update(_message(41, target=target)), context)
+    assert tg_handler.PENDING_REPLY_KEY not in context.user_data
+    client.send_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize("reply_to_prompt", [False, True])
+async def test_switch_to_legacy_ignores_picker_prompt_and_unrelated_text(reply_to_prompt):
+    client = _client([_chat(23, "Other")])
+    context = _context(client)
+    picker_prompt = await _select(context)
+    original = await _legacy(context)
+    for target in (None, picker_prompt.message_id):
+        await tg_handler._on_text_reply(_update(_message(32, target=target)), context)
+    client.send_message.assert_not_awaited()
+    reply = _update(_message(33, target=31 if reply_to_prompt else original.message_id))
+    await tg_handler._on_text_reply(reply, context)
+    await tg_handler._on_text_reply(reply, context)
+    client.send_message.assert_awaited_once()
+    assert client.send_message.await_args.args[0] == 77
+
+
+async def test_switch_to_picker_ignores_previous_legacy_replies_and_button():
+    client = _client([_chat(23, "Other")])
+    context = _context(client)
+    original = await _legacy(context, 7, 8)
+    prompt = await _select(context)
+    for target in (original.message_id, 8):
+        await tg_handler._on_text_reply(_update(_message(33, target=target)), context)
+    client.send_message.assert_not_awaited()
+    await tg_handler._on_text_reply(_update(_message(34, target=prompt.message_id)), context)
+    assert client.send_message.await_args.args[0] == 23
+
+
+async def test_legacy_selection_revokes_unselected_picker_menu():
+    client = _client([_chat(23, "Other")])
+    context = _context(client)
+    listing, markup = await _open(context)
+    await _legacy(context)
+    stale = await _click(context, listing, _data(markup, "Диалог · Other"))
+    assert "устарел" in stale.answer.await_args.args[0]
+    listing.reply_text.assert_not_awaited()
+    assert context.user_data[tg_handler.PENDING_REPLY_KEY] == 77
+
+
 async def test_directory_filters_and_labels_only_existing_writable_conversations():
     client = _client([
         _chat(-10, "Team", kind="GROUP_CHAT"), _chat(11, participants={"900": 0, "901": 0}),

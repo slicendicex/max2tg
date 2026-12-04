@@ -821,6 +821,7 @@ async def test_album_never_claims_target_from_another_telegram_chat_or_user(fast
     other_user = _make_context(bot_data=groups)
     selection = _make_update_with_query(_make_callback_query("reply:42"))
     selection.update_id = 50
+    selection.effective_user.id = 7
     await _on_reply_button(selection, selected)
 
     await _on_media_reply(_make_album_update(10, user_id=15), other_user)
@@ -829,6 +830,9 @@ async def test_album_never_claims_target_from_another_telegram_chat_or_user(fast
     for message_id in (10, 11):
         update = _make_album_update(message_id)
         update.update_id = 51 + message_id
+        update.message.chat_id = -100
+        update.message.from_user.id = 7
+        update.message.reply_to_message = selection.callback_query.message if message_id == 10 else None
         await _on_media_reply(update, selected)
     await _on_media_reply(_make_album_update(12, user_id=15), other_user)
     await _wait_for_album_delivery(selected)
