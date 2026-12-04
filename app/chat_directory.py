@@ -92,7 +92,7 @@ class ChatDirectory:
         for index, row in enumerate(recipients, offset + 1):
             kind = "Диалог" if row.kind == "DIALOG" else "Группа"
             name = row.title or self.names.get(row.peer_id)
-            labels.append(f"{kind} · {name}" if name else f"{kind} №{index}")
+            labels.append(name or f"{kind} №{index}")
         counts = Counter(labels)
         return [
             (row.chat_id, f"{label} ({index})" if counts[label] > 1 else label)
@@ -118,4 +118,7 @@ class ChatDirectory:
                 continue
             peer_id = normalize_max_id(record.get("id")) or normalize_max_id(record.get("userId"))
             if peer_id in ids:
+                names = record.get("names")
+                if isinstance(names, list) and names and not isinstance(names[0], dict):
+                    record = {**record, "names": []}
                 self.names[peer_id] = _label_text(ContactResolver._extract_name_from_contact(record))

@@ -213,7 +213,7 @@ class ContactResolver:
     def _extract_name_from_contact(c: dict) -> str:
         # Max stores names in a "names" array: [{firstName, lastName, name, type}]
         names_list = c.get("names")
-        if isinstance(names_list, list) and names_list and isinstance(names_list[0], dict):
+        if isinstance(names_list, list) and names_list:
             n = names_list[0]
             first = n.get("firstName", "")
             last = n.get("lastName", "")

@@ -237,6 +237,12 @@ Max (WebSocket) ──→ max2tg ──→ [SOCKS5 proxy] ──→ Telegram Bot
 2. Новые входящие сообщения пересылаются в указанный Telegram-чат
 3. Если `REPLY_ENABLED=true`, под каждым сообщением появляется кнопка «Ответить» — нажав её, можно отправить обратно в соответствующий чат Max текст или вложение: фото, документ, видео, голосовое или аудио. Подпись к файлу уходит текстом сообщения. Telegram отдаёт ботам файлы размером до 20 МБ — более крупные вложения переслать не получится
 
+### Отправка через `/chats`
+
+1. Установите `REPLY_ENABLED=true`. При запуске бот сам добавляет `/chats` в меню команд Telegram. Команду также можно ввести вручную.
+2. В настроенном Telegram-чате откройте `/chats`, выберите существующий диалог или группу MAX. Для навигации используйте «Назад» и «Дальше», для повторной загрузки списка — «Обновить».
+3. Ответьте на приглашение бота текстом, вложением или фотоальбомом. Выбор действует на одну отправку. Для отмены используйте `/cancel`.
+
 ## Приватность и логи
 
 Логи и отладочные дампы содержат вашу переписку — учитывайте это, прежде чем куда-то их отправлять.
@@ -524,6 +530,12 @@ Max (WebSocket) ──→ max2tg ──→ [SOCKS5 proxy] ──→ Telegram Bot
 1. The app connects to Max via WebSocket (`wss://api.oneme.ru/websocket`, a binary protocol: MessagePack packets, optionally LZ4-compressed) using your account credentials
 2. Incoming messages are forwarded to the specified Telegram chat
 3. If `REPLY_ENABLED=true`, each message includes a "Reply" button — press it and send back either text or an attachment (photo, document, video, voice or audio) to the corresponding Max chat. A file's caption is forwarded as the message text. Telegram caps bot file downloads at 20 MB, so larger attachments cannot be forwarded
+
+### Sending with `/chats`
+
+1. Set `REPLY_ENABLED=true`. On startup, the bot adds `/chats` to the Telegram command menu. You can also type the command directly.
+2. In the configured Telegram chat, open `/chats` and choose an existing MAX conversation or group. Use **Back** («Назад») and **Next** («Дальше») to browse, or **Refresh** («Обновить») to reload the list.
+3. Reply to the bot's prompt with text, an attachment, or a photo album. The selection applies to one send. Use `/cancel` to clear it.
 
 ## Privacy and logs
 

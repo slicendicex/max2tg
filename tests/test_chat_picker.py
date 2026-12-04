@@ -25,7 +25,8 @@ def _client(chats=(), marker=100):
 
 
 def _context(client):
-    return SimpleNamespace(user_data={}, bot_data={"allowed_chat_id": -100, "max_client": client})
+    return SimpleNamespace(user_data={}, bot_data={"allowed_chat_id": -100, "max_client": client},
+                           bot=SimpleNamespace(id=999))
 
 
 def _message(message_id, *, target=None, album=None, photo=None, user_id=42, chat_id=-100):
@@ -74,8 +75,10 @@ async def _click(context, message, data, *, user_id=42):
 async def _select(context):
     listing, markup = await _open(context)
     prompt = _message(12)
+    prompt.from_user = context.bot
+    prompt.text = "Test User, ответьте на это сообщение, чтобы отправить в MAX → Other.\nДля отмены используйте /cancel."
     listing.reply_text.return_value = prompt
-    await _click(context, listing, _data(markup, "Диалог · Other"))
+    await _click(context, listing, _data(markup, "Other"))
     assert isinstance(listing.reply_text.await_args.kwargs["reply_markup"], ForceReply)
     return prompt
 
@@ -106,18 +109,34 @@ async def test_opening_chats_revokes_any_unused_recipient_even_if_max_is_unavail
     client.send_message.assert_not_awaited()
 
 
-@pytest.mark.parametrize("reply_to_prompt", [False, True])
-async def test_switch_to_legacy_ignores_picker_prompt_and_unrelated_text(reply_to_prompt):
+@pytest.mark.parametrize("target", [None, 30, 31, 45])
+async def test_switch_to_legacy_ignores_old_picker_prompt_and_accepts_next_message(target):
     client = _client([_chat(23, "Other")])
     context = _context(client)
     picker_prompt = await _select(context)
-    original = await _legacy(context)
-    for target in (None, picker_prompt.message_id):
-        await tg_handler._on_text_reply(_update(_message(32, target=target)), context)
+    await _legacy(context)
+    stale = _message(32)
+    stale.reply_to_message = picker_prompt
+    await tg_handler._on_text_reply(_update(stale), context)
     client.send_message.assert_not_awaited()
-    reply = _update(_message(33, target=31 if reply_to_prompt else original.message_id))
+    reply = _update(_message(33, target=target))
     await tg_handler._on_text_reply(reply, context)
     await tg_handler._on_text_reply(reply, context)
+    client.send_message.assert_awaited_once()
+    assert client.send_message.await_args.args[0] == 77
+
+
+async def test_legacy_accepts_media_without_reply_after_picker_selection(monkeypatch):
+    client = _client([_chat(23, "Other")])
+    context = _context(client)
+    picker_prompt = await _select(context)
+    await _legacy(context)
+    monkeypatch.setattr(tg_handler, "_download_media", AsyncMock(return_value=b"photo"))
+    stale = _message(32, photo=object())
+    stale.reply_to_message = picker_prompt
+    await tg_handler._on_media_reply(_update(stale), context)
+    client.upload_file.assert_not_awaited()
+    await tg_handler._on_media_reply(_update(_message(33, photo=object())), context)
     client.send_message.assert_awaited_once()
     assert client.send_message.await_args.args[0] == 77
 
@@ -139,7 +158,7 @@ async def test_legacy_selection_revokes_unselected_picker_menu():
     context = _context(client)
     listing, markup = await _open(context)
     await _legacy(context)
-    stale = await _click(context, listing, _data(markup, "Диалог · Other"))
+    stale = await _click(context, listing, _data(markup, "Other"))
     assert "устарел" in stale.answer.await_args.args[0]
     listing.reply_text.assert_not_awaited()
     assert context.user_data[tg_handler.PENDING_REPLY_KEY] == 77
@@ -155,9 +174,38 @@ async def test_directory_filters_and_labels_only_existing_writable_conversations
     client.cmd.return_value = {"contacts": [{"id": 901, "names": [{"firstName": "Existing", "lastName": "Peer"}]}]}
     directory = ChatDirectory(client, client.ready_session, client.chat_picker_snapshot)
 
-    assert await directory.page(0) == [(-10, "Группа · Team"), (11, "Диалог · Existing Peer"), (15, "Диалог №3")]
+    assert await directory.page(0) == [(-10, "Team"), (11, "Existing Peer"), (15, "Диалог №3")]
     client.cmd.assert_awaited_once_with(OpCode.CONTACT_GET, {"contactIds": [901]}, timeout=3)
     assert client.chat_picker_snapshot.chats[1]["title"] is None
+
+
+async def test_directory_distinguishes_same_name_across_types_and_keeps_fallback():
+    client = _client([_chat(1, "Team"), _chat(-2, "Team", kind="GROUP_CHAT"), _chat(-3, kind="CHAT")])
+    directory = ChatDirectory(client, client.ready_session, client.chat_picker_snapshot)
+    assert await directory.page(0) == [(1, "Team (1)"), (-2, "Team (2)"), (-3, "Группа №3")]
+
+
+async def test_private_picker_prompt_and_confirmation_use_plain_recipient_name():
+    client = _client([_chat(23, "Other")])
+    context = _context(client)
+    listing, markup = await _open(context)
+    listing.chat.type = "private"
+    prompt = _message(12)
+    listing.reply_text.return_value = prompt
+    await _click(context, listing, _data(markup, "Other"))
+    assert listing.reply_text.await_args.args[0].startswith(
+        "Ответьте на это сообщение, чтобы отправить в MAX → <b>Other</b>."
+    )
+    reply = _message(13, target=prompt.message_id)
+    await tg_handler._on_text_reply(_update(reply), context)
+    assert reply.reply_text.await_args.args == ("✅ Отправлено → <b>Other</b>",)
+    await _legacy(context)
+    prompt.from_user = context.bot
+    prompt.text = "Ответьте на это сообщение, чтобы отправить в MAX → Other.\nДля отмены используйте /cancel."
+    stale = _message(33)
+    stale.reply_to_message = prompt
+    await tg_handler._on_text_reply(_update(stale), context)
+    client.send_message.assert_awaited_once()
 
 
 async def test_directory_deduplicates_and_stops_when_server_repeats_earlier_marker():
@@ -190,15 +238,15 @@ async def test_picker_paginates_on_demand_and_refresh_reloads_from_snapshot():
 
     next_button = await _click(context, listing, _data(first, "Дальше"))
     second = next_button.edit_message_text.await_args.kwargs["reply_markup"]
-    assert _data(second, "Диалог · Older")
-    stale = await _click(context, listing, _data(first, "Диалог · 1"))
+    assert _data(second, "Older")
+    stale = await _click(context, listing, _data(first, "1"))
     assert "устарел" in stale.answer.await_args.args[0]
     previous = await _click(context, listing, _data(second, "Назад"))
     first = previous.edit_message_text.await_args.kwargs["reply_markup"]
     refreshed = await _click(context, listing, _data(first, "Обновить"))
     first = refreshed.edit_message_text.await_args.kwargs["reply_markup"]
     next_button = await _click(context, listing, _data(first, "Дальше"))
-    assert _data(next_button.edit_message_text.await_args.kwargs["reply_markup"], "Диалог · Refreshed")
+    assert _data(next_button.edit_message_text.await_args.kwargs["reply_markup"], "Refreshed")
     assert [call.args for call in client.fetch_chats_page.await_args_list] == [(100,), (100,)]
 
 
@@ -214,7 +262,7 @@ async def test_empty_filtered_page_can_continue_and_failed_page_is_retryable():
     assert "Не удалось" in failed.edit_message_text.await_args.args[0]
     filtered = await _click(context, listing, _data(failed.edit_message_text.await_args.kwargs["reply_markup"], "Дальше"))
     available = await _click(context, listing, _data(filtered.edit_message_text.await_args.kwargs["reply_markup"], "Дальше"))
-    assert _data(available.edit_message_text.await_args.kwargs["reply_markup"], "Диалог · Available")
+    assert _data(available.edit_message_text.await_args.kwargs["reply_markup"], "Available")
     assert [call.args for call in client.fetch_chats_page.await_args_list] == [(100,), (100,), (200,)]
 
 
@@ -225,10 +273,10 @@ async def test_picker_fills_partial_visible_page_before_advancing():
     listing, first = await _open(context)
     filled = await _click(context, listing, _data(first, "Дальше"))
     markup = filled.edit_message_text.await_args.kwargs["reply_markup"]
-    assert _data(markup, "Диалог · 7")
-    assert _data(markup, "Диалог · 8")
+    assert _data(markup, "7")
+    assert _data(markup, "8")
     advanced = await _click(context, listing, _data(markup, "Дальше"))
-    assert _data(advanced.edit_message_text.await_args.kwargs["reply_markup"], "Диалог · 9")
+    assert _data(advanced.edit_message_text.await_args.kwargs["reply_markup"], "9")
     client.fetch_chats_page.assert_awaited_once_with(100)
 
 
@@ -245,7 +293,7 @@ async def test_picker_rejects_other_users_chats_messages_and_old_sessions():
     client = _client([_chat(23, "Other")])
     context = _context(client)
     listing, markup = await _open(context)
-    data = _data(markup, "Диалог · Other")
+    data = _data(markup, "Other")
     for message, user_id in [(listing, 43), (_message(11, chat_id=-101), 42), (_message(99), 42)]:
         query = await _click(context, message, data, user_id=user_id)
         assert "устарел" in query.answer.await_args.args[0]
@@ -329,7 +377,7 @@ async def test_cancel_revokes_unselected_menu():
     context = _context(client)
     listing, markup = await _open(context)
     await tg_handler._on_cancel(_update(_message(13)), context)
-    query = await _click(context, listing, _data(markup, "Диалог · Other"))
+    query = await _click(context, listing, _data(markup, "Other"))
     assert "устарел" in query.answer.await_args.args[0]
     listing.reply_text.assert_not_awaited()
 
