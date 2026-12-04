@@ -21,6 +21,7 @@ class Settings:
     debug: bool = False
     reply_enabled: bool = False
     max_forward_channels: bool = False
+    max_chats_list_diagnostic: bool = False
 
 
 def load_settings() -> Settings:
@@ -62,6 +63,7 @@ def load_settings() -> Settings:
         max_chat_ids=os.environ.get("MAX_CHAT_IDS") or None,
         max_exclude_chat_ids=os.environ.get("MAX_EXCLUDE_CHAT_IDS") or None,
         max_forward_channels=os.environ.get("MAX_FORWARD_CHANNELS", "").strip().lower() in ("1", "true", "yes"),
+        max_chats_list_diagnostic=os.environ.get("MAX_CHATS_LIST_DIAGNOSTIC", "").strip().lower() in ("1", "true", "yes"),
         max_proxy=max_proxy,
         tg_proxy=os.environ.get("TG_PROXY") or None,
         tg_read_timeout=int(os.environ.get("TG_READ_TIMEOUT", 0)) or None,

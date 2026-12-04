@@ -22,6 +22,7 @@ from aiohttp_socks import ProxyConnector
 
 log = logging.getLogger(__name__)
 auth_snapshot_log = log.getChild("auth_snapshot")
+chats_list_log = log.getChild("chats_list")
 
 _SNAPSHOT_MARKERS = ("chatMarker", "marker", "nextMarker")
 _SNAPSHOT_FIELDS = (*_SNAPSHOT_MARKERS, "hasMore", "chatsSync", "chatsCount")
@@ -183,8 +184,8 @@ def _snapshot_enum(record: dict, field: str, known_values: frozenset[str]) -> st
     return value_type
 
 
-def _auth_snapshot_summary(payload: dict) -> dict:
-    """Summarize only fixed fields, known enums and counts from a LOGIN response."""
+def _chat_payload_summary(payload: dict) -> dict:
+    """Summarize only fixed fields, known enums and counts from a chat response."""
     pagination = {field: {"type": _snapshot_field_type(payload, field)} for field in _SNAPSHOT_FIELDS}
     for field in _SNAPSHOT_MARKERS:
         if pagination[field]["type"] == "integer":
@@ -214,6 +215,41 @@ def _auth_snapshot_summary(payload: dict) -> dict:
         "chat_field_types": field_types,
         "chat_type_status_counts": type_status_counts,
     }
+
+
+def _chat_ids(chats: list) -> list[int]:
+    return [
+        chat_id for chat in chats
+        if isinstance(chat, dict) and (chat_id := normalize_max_id(chat.get("id"))) is not None
+    ]
+
+
+def _chats_list_summary(payload: dict, requested_marker: int, snapshot_ids: set[int] | None) -> dict:
+    summary = _chat_payload_summary(payload)
+    marker = payload.get("marker")
+    if type(marker) is not int:
+        pagination_status = "unknown"
+    elif marker <= 0:
+        pagination_status = "end"
+    elif marker == requested_marker:
+        pagination_status = "repeated_marker"
+    else:
+        pagination_status = "more"
+    summary["pagination_status"] = pagination_status
+    has_more = payload.get("hasMore")
+    if type(has_more) is bool:
+        summary["has_more_flag"] = has_more
+
+    chats = payload.get("chats")
+    if not isinstance(chats, list):
+        return summary
+    chat_ids = _chat_ids(chats)
+    unique_ids = set(chat_ids)
+    summary["unique_chat_count"] = len(unique_ids)
+    summary["duplicate_chat_count"] = len(chat_ids) - len(unique_ids)
+    summary["invalid_chat_id_count"] = len(chats) - summary["malformed_chat_count"] - len(chat_ids)
+    summary["snapshot_overlap_count"] = len(unique_ids & snapshot_ids) if snapshot_ids is not None else None
+    return summary
 
 
 def _log_task_exception(task: "asyncio.Task") -> None:
@@ -339,6 +375,7 @@ class OpCode(IntEnum):
     CONTACT_PRESENCE = 35
     CHAT_GET = 48
     GET_MESSAGES = 49
+    CHATS_LIST = 53
     SEND_MESSAGE = 64
     EDIT_MESSAGE = 67
     PHOTO_UPLOAD = 80
@@ -385,10 +422,12 @@ class MaxClient:
     ATTACH_READY_TIMEOUT_SEC = 60
 
     def __init__(self, token: str, device_id: str, chat_ids: str | None = None, debug: bool = False,
-                 proxy_url: str | None = None, exclude_chat_ids: str | None = None):
+                 proxy_url: str | None = None, exclude_chat_ids: str | None = None,
+                 *, chats_list_diagnostic: bool = False):
         self.token = token
         self.device_id = device_id
         self.debug = debug
+        self._chats_list_diagnostic_pending = chats_list_diagnostic
         self.proxy_url = proxy_url
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._seq = 0
@@ -399,7 +438,7 @@ class MaxClient:
         self._heartbeat_task: asyncio.Task | None = None
         self._session: aiohttp.ClientSession | None = None
         self._dispatch_counter = 0
-        self._pending: dict[tuple[int, int], asyncio.Future[dict]] = {}
+        self._pending: dict[tuple[int, int], asyncio.Future[tuple[int, dict] | None]] = {}
         # fileId (as str) → future resolved when NOTIF_ATTACH says it is processed
         self._attach_waiters: dict[str, asyncio.Future] = {}
         # Sent in the hello packet; the web client generates one per page load.
@@ -446,8 +485,9 @@ class MaxClient:
             if sum(attach.get("_type") == "FILE" for attach in attaches) > 1:
                 raise ValueError("MAX accepts at most one FILE attachment per message")
         frame = encode_frame(cmd=0, seq=seq, opcode=opcode, payload=payload)
-        payload_preview = json.dumps(payload, ensure_ascii=False, default=_json_default)
-        log.debug(">>> SEND op=%d seq=%d | %s", opcode, seq, self._mask_sensitive(payload_preview)[:800])
+        if opcode != OpCode.CHATS_LIST:
+            payload_preview = json.dumps(payload, ensure_ascii=False, default=_json_default)
+            log.debug(">>> SEND op=%d seq=%d | %s", opcode, seq, self._mask_sensitive(payload_preview)[:800])
         await ws.send_bytes(frame)
 
     async def _send(self, opcode: int, payload: dict) -> int:
@@ -460,24 +500,31 @@ class MaxClient:
 
     async def cmd(self, opcode: int, payload: dict, timeout: float = 10) -> dict:
         """Send a request and wait for the response (cmd=1 with same seq)."""
+        outcome, response = await self._request(opcode, payload, timeout)
+        return response if outcome == "ok" else {}
+
+    async def _request(self, opcode: int, payload: dict, timeout: float = 10) -> tuple[str, dict]:
         ws = self._ws
         if ws is None or self.ready_session is None:
-            return {}
+            return "disconnected", {}
         seq = self._next_seq()
         key = (opcode, seq)
         if key in self._pending:
             log.warning("MAX request sequence is still in use: op=%d seq=%d", opcode, seq)
-            return {}
+            return "sequence_unavailable", {}
         fut = asyncio.get_running_loop().create_future()
         self._pending[key] = fut
         try:
             async with asyncio.timeout(timeout):
                 await self._send_frame(ws, opcode, payload, seq)
                 result = await fut
-            return result if self.ready_session is ws else {}
+            if result is None or self.ready_session is not ws:
+                return "disconnected", {}
+            command, response = result
+            return ("ok", response) if command == 1 else ("rejected", {})
         except asyncio.TimeoutError:
             log.warning("cmd timeout: op=%d seq=%d", opcode, seq)
-            return {}
+            return "timeout", {}
         finally:
             if self._pending.get(key) is fut:
                 del self._pending[key]
@@ -618,11 +665,32 @@ class MaxClient:
             raise MaxLoginError("MAX LOGIN: response is missing the account ID")
         self._my_id = my_id
         log.info("Authorized!", extra={"diagnostic_event": "max-authorized"})
-        auth_snapshot_log.info("MAX AUTH_SNAPSHOT: %s", json.dumps(_auth_snapshot_summary(payload), sort_keys=True))
+        auth_snapshot_log.info("MAX AUTH_SNAPSHOT: %s", json.dumps(_chat_payload_summary(payload), sort_keys=True))
+        if self._chats_list_diagnostic_pending:
+            self._chats_list_diagnostic_pending = False
+            marker = payload.get("chatMarker")
+            if type(marker) is int and 0 < marker < (1 << 63):
+                chats = payload.get("chats")
+                snapshot_ids = set(_chat_ids(chats)) if isinstance(chats, list) else None
+                self._start_callback(self._diagnose_chats_list(marker, snapshot_ids))
+            else:
+                chats_list_log.info('MAX CHATS_LIST: {"outcome": "skipped_invalid_chat_marker"}')
         if self.debug:
             self._dump_json("snapshot.json", payload)
         if self._on_ready_cb:
             self._start_callback(self._on_ready_cb(payload))
+
+    async def _diagnose_chats_list(self, marker: int, snapshot_ids: set[int] | None) -> None:
+        try:
+            outcome, response = await self._request(OpCode.CHATS_LIST, {"marker": marker, "count": 10})
+        except asyncio.CancelledError:
+            chats_list_log.info('MAX CHATS_LIST: {"outcome": "disconnected"}')
+            raise
+        except (aiohttp.ClientError, OSError, RuntimeError):
+            outcome, response = "transport_error", {}
+        summary = _chats_list_summary(response, marker, snapshot_ids) if outcome == "ok" else {}
+        summary["outcome"] = outcome
+        chats_list_log.info("MAX CHATS_LIST: %s", json.dumps(summary, sort_keys=True))
 
     async def _end_connection(self) -> None:
         self._ws = None
@@ -635,7 +703,7 @@ class MaxClient:
             task.cancel()
         for fut in self._pending.values():
             if not fut.done():
-                fut.set_result({})
+                fut.set_result(None)
         self._pending.clear()
         for fut in self._attach_waiters.values():
             if not fut.done():
@@ -681,7 +749,9 @@ class MaxClient:
         if cmd in (1, 3):
             fut = self._pending.get((op, seq))
             if fut is not None and not fut.done():
-                fut.set_result(payload if cmd == 1 else {})
+                fut.set_result((cmd, payload if cmd == 1 else {}))
+            if op == OpCode.CHATS_LIST:
+                return
             if cmd == 3:
                 if op == OpCode.PHOTO_UPLOAD:
                     log.warning("MAX rejected the photo upload slot request (op=%s seq=%s)", op, seq)
@@ -707,7 +777,7 @@ class MaxClient:
             await self._send(OpCode.HEARTBEAT_PING, {"interactive": True})
         elif op == OpCode.NOTIF_ATTACH:
             self._resolve_attach_waiter(payload.get("fileId"), error=payload.get("error"))
-        elif cmd != 1:
+        elif cmd != 1 and op != OpCode.CHATS_LIST:
             preview = json.dumps(payload, ensure_ascii=False, default=_json_default)
             log.info("<<< EVENT op=%-4s cmd=%-3s | %s", op, cmd, self._mask_sensitive(preview)[:500])
 

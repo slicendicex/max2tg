@@ -12,7 +12,9 @@ from telegram.error import BadRequest, NetworkError
 
 from app.config import load_settings
 from app.max_auth import AUTH_REQUIRED_EXIT_CODE, is_rejected, remember_rejected
-from app.max_client import MaxAuthorizationError, MaxLoginError, MaxTokenRejectedError, auth_snapshot_log
+from app.max_client import (
+    MaxAuthorizationError, MaxLoginError, MaxTokenRejectedError, auth_snapshot_log, chats_list_log,
+)
 from app.max_listener import create_max_client
 from app.process_lock import acquire
 from app.tg_handler import build_tg_app, stop_media_groups
@@ -51,7 +53,8 @@ def _private_log_handlers(log_dir: str) -> list[logging.Handler]:
         os.path.join(log_dir, "max-auth-snapshot.log"),
         maxBytes=1024 * 1024, backupCount=2, encoding="utf-8", delay=True,
     )
-    snapshot_handler.addFilter(lambda record: record.name == auth_snapshot_log.name)
+    diagnostic_loggers = {auth_snapshot_log.name, chats_list_log.name}
+    snapshot_handler.addFilter(lambda record: record.name in diagnostic_loggers)
     snapshot_handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
     handlers.append(snapshot_handler)
     return handlers
@@ -160,6 +163,7 @@ async def main() -> int:
         debug=settings.debug, reply_enabled=settings.reply_enabled, proxy_url=settings.max_proxy,
         exclude_chat_ids=settings.max_exclude_chat_ids,
         forward_channels=settings.max_forward_channels,
+        chats_list_diagnostic=settings.max_chats_list_diagnostic,
     )
 
     tg_app = None

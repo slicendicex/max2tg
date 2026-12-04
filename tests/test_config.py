@@ -144,6 +144,11 @@ class TestLoadSettingsValid:
     def test_max_forward_channels_defaults_to_false(self):
         assert _load_settings_with_env(_env()).max_forward_channels is False
 
+    @pytest.mark.parametrize(("value", "enabled"), [("true", True), ("1", True), ("false", False), ("", False)])
+    def test_max_chats_list_diagnostic_is_opt_in(self, value, enabled):
+        assert _load_settings_with_env(_env(MAX_CHATS_LIST_DIAGNOSTIC=value)).max_chats_list_diagnostic is enabled
+        assert _load_settings_with_env(_env()).max_chats_list_diagnostic is False
+
     @pytest.mark.parametrize("value, expected", [("false", False), (" TRUE ", True), ("1", True)])
     def test_max_forward_channels_setting(self, value, expected):
         assert _load_settings_with_env(_env(MAX_FORWARD_CHANNELS=value)).max_forward_channels is expected

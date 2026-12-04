@@ -1,5 +1,6 @@
 """Tests for app/main.py — polling error logging."""
 
+import asyncio
 import logging
 from unittest.mock import AsyncMock, Mock
 
@@ -133,7 +134,7 @@ def test_private_diagnostics_do_not_render_message_arguments_or_exception(capsys
     assert capsys.readouterr().out == "diagnostic telegram-send-failed\n"
 
 
-def test_private_logging_saves_only_sanitized_auth_snapshot(tmp_path, capsys, caplog):
+async def test_private_logging_saves_only_sanitized_chat_diagnostics(tmp_path, capsys, caplog):
     root = logging.getLogger()
     handlers = entrypoint._private_log_handlers(str(tmp_path))
     for handler in handlers:
@@ -142,21 +143,26 @@ def test_private_logging_saves_only_sanitized_auth_snapshot(tmp_path, capsys, ca
         assert not list(tmp_path.iterdir())
         with caplog.at_level(logging.INFO):
             entrypoint.log.warning("private-unrelated-log")
-            MaxClient(token="private-token", device_id="device")._accept_snapshot({
+            client = MaxClient(token="private-token", device_id="device", chats_list_diagnostic=True)
+            client._request = AsyncMock(return_value=("ok", {
+                "marker": 0, "chats": [{"type": "GROUP_CHAT", "status": "ACTIVE", "title": "private-page-title"}],
+            }))
+            client._accept_snapshot({
                 "profile": {"contact": {"id": "private-account"}},
                 "chatMarker": 123456789,
                 "chats": [{"type": "CHAT", "status": "ACTIVE", "title": "private-title"}],
             })
+            await asyncio.gather(*client._callback_tasks)
     finally:
         for handler in handlers:
             root.removeHandler(handler)
             handler.close()
 
     lines = (tmp_path / "max-auth-snapshot.log").read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 1
-    assert 'MAX AUTH_SNAPSHOT:' in lines[0]
-    assert '"chat_count": 1' in lines[0]
+    assert len(lines) == 2
+    assert "MAX AUTH_SNAPSHOT:" in lines[0]
     assert '"CHAT": {"ACTIVE": 1}' in lines[0]
-    assert "private-" not in lines[0]
-    assert "123456789" not in lines[0]
+    assert "MAX CHATS_LIST:" in lines[1]
+    assert '"GROUP_CHAT": {"ACTIVE": 1}' in lines[1]
+    assert all('"chat_count": 1' in line and "private-" not in line and "123456789" not in line for line in lines)
     assert capsys.readouterr().out == "diagnostic max-authorized\n"

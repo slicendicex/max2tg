@@ -367,6 +367,184 @@ def test_auth_snapshot_distinguishes_empty_chat_list_from_unavailable_count(
     assert summary["pagination"]["nextMarker"] == {"type": "missing"}
 
 
+def _chats_list_logs(caplog):
+    prefix = "MAX CHATS_LIST: "
+    return [
+        json.loads(record.getMessage().removeprefix(prefix))
+        for record in caplog.records if record.name == "app.max_client.chats_list"
+    ]
+
+
+async def test_chats_list_diagnostic_uses_one_wire_request_and_logs_only_metadata(caplog):
+    client = MaxClient("private-token", "device", chats_list_diagnostic=True)
+    request_marker = 123456789
+    reply_marker = 987654321
+    login = {
+        "profile": {"contact": {"id": "private-account"}},
+        "chatMarker": request_marker,
+        "chats": [{"id": "192837465"}],
+    }
+    page = {
+        "marker": reply_marker,
+        "hasMore": True,
+        "chats": [
+            {"id": 192837465, "type": "DIALOG", "status": "ACTIVE", "title": "private-title"},
+            {"id": "192837465", "type": "DIALOG", "status": "ACTIVE"},
+            {"id": -222333444, "type": "CHANNEL", "status": "LEFT"},
+            {"id": "private-invalid-id", "type": "private-type", "status": "private-status"},
+            None,
+        ],
+        "private-field": {"message": {"text": "private-message"}},
+    }
+
+    class ReplyingSocket(_FakeWebSocket):
+        async def send_bytes(self, frame):
+            await super().send_bytes(frame)
+            seq = decode_frame(frame)["seq"]
+            await client._handle(decode_frame(_reply(OpCode.CHATS_LIST, seq, page).data))
+
+    ws = ReplyingSocket([])
+    client._ws = ws
+    with caplog.at_level(logging.DEBUG, logger="app.max_client"):
+        client._accept_snapshot(login)
+        await asyncio.gather(*client._callback_tasks)
+        await client._end_connection()
+        next_ws = ReplyingSocket([])
+        client._ws = next_ws
+        client._accept_snapshot({**login, "chatMarker": reply_marker})
+        await asyncio.sleep(0)
+
+    assert [decode_frame(frame) for frame in ws.sent] == [
+        {"cmd": 0, "seq": 0, "opcode": 53, "payload": {"marker": request_marker, "count": 10}},
+    ]
+    assert not next_ws.sent
+    assert not client._pending
+    [summary] = _chats_list_logs(caplog)
+    assert summary["outcome"] == "ok"
+    assert summary["pagination_status"] == "more"
+    assert summary["has_more_flag"] is True
+    assert summary["pagination"]["marker"] == {"type": "integer", "sign": "positive"}
+    assert summary["chat_count"] == 5
+    assert summary["malformed_chat_count"] == 1
+    assert summary["unique_chat_count"] == 2
+    assert summary["duplicate_chat_count"] == 1
+    assert summary["invalid_chat_id_count"] == 1
+    assert summary["snapshot_overlap_count"] == 1
+    assert summary["chat_type_status_counts"] == {
+        "DIALOG": {"ACTIVE": 2}, "CHANNEL": {"LEFT": 1}, "unknown": {"unknown": 1},
+    }
+    for value in ("private-", str(request_marker), str(reply_marker), "192837465", "222333444"):
+        assert value not in caplog.text
+
+
+@pytest.mark.parametrize(("enabled", "marker", "expected"), [
+    (False, 17, []),
+    (True, None, [{"outcome": "skipped_invalid_chat_marker"}]),
+    (True, True, [{"outcome": "skipped_invalid_chat_marker"}]),
+    (True, "17", [{"outcome": "skipped_invalid_chat_marker"}]),
+    (True, 0, [{"outcome": "skipped_invalid_chat_marker"}]),
+    (True, -17, [{"outcome": "skipped_invalid_chat_marker"}]),
+    (True, 1 << 63, [{"outcome": "skipped_invalid_chat_marker"}]),
+])
+async def test_chats_list_diagnostic_skips_without_opt_in_or_valid_first_marker(caplog, enabled, marker, expected):
+    client = MaxClient("token", "device", chats_list_diagnostic=enabled)
+    ws = _FakeWebSocket([])
+    client._ws = ws
+    login = {"profile": {"contact": {"id": 9}}}
+    with caplog.at_level(logging.INFO, logger="app.max_client.chats_list"):
+        client._accept_snapshot({**login, "chatMarker": marker})
+        client._accept_snapshot({**login, "chatMarker": 23})
+        await asyncio.sleep(0)
+    assert not ws.sent
+    assert _chats_list_logs(caplog) == expected
+
+
+@pytest.mark.parametrize(("reply", "status"), [
+    ({"marker": 0, "chats": []}, "end"),
+    ({"marker": -1, "chats": []}, "end"),
+    ({"marker": 17, "chats": []}, "repeated_marker"),
+    ({"marker": "private-marker", "chats": []}, "unknown"),
+    ({}, "unknown"),
+])
+async def test_chats_list_diagnostic_reports_pagination_status_for_one_response(caplog, reply, status):
+    client = _make_client()
+    with (
+        caplog.at_level(logging.INFO, logger="app.max_client.chats_list"),
+        patch.object(client, "_request", AsyncMock(return_value=("ok", reply))) as request,
+    ):
+        await client._diagnose_chats_list(17, None)
+
+    request.assert_awaited_once_with(OpCode.CHATS_LIST, {"marker": 17, "count": 10})
+    [summary] = _chats_list_logs(caplog)
+    assert summary["outcome"] == "ok"
+    assert summary["pagination_status"] == status
+    assert summary["chat_count"] == (0 if "chats" in reply else None)
+    assert "private-marker" not in caplog.text
+
+
+async def test_chats_list_diagnostic_distinguishes_rejection_from_empty_success(caplog):
+    client = MaxClient("private-token", "device", chats_list_diagnostic=True)
+
+    class RejectingSocket(_FakeWebSocket):
+        async def send_bytes(self, frame):
+            await super().send_bytes(frame)
+            seq = decode_frame(frame)["seq"]
+            payload = {"error": "private-error", "chats": [{"id": "private-id"}]}
+            await client._handle(decode_frame(_reply(OpCode.CHATS_LIST, seq, payload, cmd=3).data))
+
+    ws = RejectingSocket([])
+    client._ws = ws
+    with caplog.at_level(logging.DEBUG, logger="app.max_client"):
+        client._accept_snapshot({"profile": {"contact": {"id": 9}}, "chatMarker": 17})
+        await asyncio.gather(*client._callback_tasks)
+
+    assert len(ws.sent) == 1
+    assert not client._pending
+    assert _chats_list_logs(caplog) == [{"outcome": "rejected"}]
+    assert "private-" not in caplog.text
+
+
+async def test_chats_list_diagnostic_times_out_without_retry(caplog):
+    client = MaxClient("token", "device", chats_list_diagnostic=True)
+    ws = _FakeWebSocket([])
+    client._ws = ws
+    request = client._request
+
+    async def request_with_short_timeout(opcode, payload):
+        return await request(opcode, payload, timeout=0.001)
+
+    with (
+        caplog.at_level(logging.INFO, logger="app.max_client.chats_list"),
+        patch.object(client, "_request", request_with_short_timeout),
+    ):
+        client._accept_snapshot({"profile": {"contact": {"id": 9}}, "chatMarker": 17})
+        await asyncio.gather(*client._callback_tasks)
+
+    assert _chats_list_logs(caplog) == [{"outcome": "timeout"}]
+    assert len(ws.sent) == 1
+    assert not client._pending
+
+
+async def test_chats_list_diagnostic_does_not_retry_after_disconnect(caplog):
+    client = MaxClient("token", "device", chats_list_diagnostic=True)
+    first_ws = _FakeWebSocket([])
+    client._ws = first_ws
+    login = {"profile": {"contact": {"id": 9}}, "chatMarker": 17}
+    with caplog.at_level(logging.INFO, logger="app.max_client.chats_list"):
+        client._accept_snapshot(login)
+        await asyncio.sleep(0)
+        await client._end_connection()
+        next_ws = _FakeWebSocket([])
+        client._ws = next_ws
+        client._accept_snapshot(login)
+        await asyncio.sleep(0)
+
+    assert _chats_list_logs(caplog) == [{"outcome": "disconnected"}]
+    assert len(first_ws.sent) == 1
+    assert not next_ws.sent
+    assert not client._pending
+
+
 class TestHelloPayload:
     """Handshake packet must look like the web client's own hello."""
 
